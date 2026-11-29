@@ -7,7 +7,7 @@ use crate::types::{
     DownloadId, DownloadKind, DownloadSnapshot, DownloadStatus, ServerInfo, StreamProbe,
     StreamVariant,
 };
-use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use parking_lot::RwLock;
@@ -500,7 +500,10 @@ fn parse_dash_mpd(xml: &str, base_url: &Url) -> Result<ParsedDash> {
                 }
             }
             Ok(Event::Text(e)) if in_base_url => {
-                let txt = e.unescape().unwrap_or_default().trim().to_string();
+                let raw = String::from_utf8_lossy(e.as_ref());
+                let txt = quick_xml::escape::unescape(&raw)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| raw.trim().to_string());
                 if in_rep {
                     rep_base = Some(txt);
                 } else if !in_adapt {
@@ -1113,7 +1116,7 @@ async fn download_segment_batch(
                             });
                             let dec = Aes128CbcDec::new(key.into(), &iv.into());
                             let decrypted = dec
-                                .decrypt_padded_mut::<Pkcs7>(&mut data)
+                                .decrypt_padded::<Pkcs7>(&mut data)
                                 .map_err(|e| anyhow!("AES-128 decrypt error: {e:?}"))?;
                             let plain_len = decrypted.len();
                             data.truncate(plain_len);

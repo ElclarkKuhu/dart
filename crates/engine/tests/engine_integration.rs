@@ -1,4 +1,4 @@
-use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use dart_engine::{
     ChecksumStatus, DownloadKind, DownloadManager, DownloadRequest, DownloadStatus,
 };
@@ -364,14 +364,14 @@ async fn hls_aes128_stream_downloads_and_decrypts() {
     let mut enc0 = vec![0u8; plain_seg0.len() + 16];
     enc0[..plain_seg0.len()].copy_from_slice(&plain_seg0);
     let enc0 = Aes128CbcEnc::new(&key.into(), &iv.into())
-        .encrypt_padded_mut::<Pkcs7>(&mut enc0, plain_seg0.len())
+        .encrypt_padded::<Pkcs7>(&mut enc0, plain_seg0.len())
         .unwrap()
         .to_vec();
 
     let mut enc1 = vec![0u8; plain_seg1.len() + 16];
     enc1[..plain_seg1.len()].copy_from_slice(&plain_seg1);
     let enc1 = Aes128CbcEnc::new(&key.into(), &iv.into())
-        .encrypt_padded_mut::<Pkcs7>(&mut enc1, plain_seg1.len())
+        .encrypt_padded::<Pkcs7>(&mut enc1, plain_seg1.len())
         .unwrap()
         .to_vec();
 

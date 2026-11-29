@@ -312,7 +312,7 @@ fn read_hkcu_default_string(subkey: &str) -> Option<String> {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(wide.as_ptr()),
-            0,
+            None,
             KEY_READ,
             &mut hkey,
         )
@@ -475,7 +475,7 @@ fn write_hkcu_keys(manifest_path: &Path) -> Result<()> {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey_wide.as_ptr()),
-                0,
+                None,
                 None,
                 REG_OPTION_NON_VOLATILE,
                 KEY_WRITE,
@@ -487,7 +487,7 @@ fn write_hkcu_keys(manifest_path: &Path) -> Result<()> {
         if err.is_err() {
             bail!("Failed creating registry key {}: {:?}", subkey, err);
         }
-        let set_err = unsafe { RegSetValueExW(hkey, None, 0, REG_SZ, Some(val_bytes)) };
+        let set_err = unsafe { RegSetValueExW(hkey, None, None, REG_SZ, Some(val_bytes)) };
         unsafe {
             let _ = RegCloseKey(hkey);
         }
@@ -512,7 +512,7 @@ pub fn is_auto_start_enabled() -> bool {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey_wide.as_ptr()),
-            0,
+            None,
             KEY_READ,
             &mut hkey,
         )
@@ -561,7 +561,7 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<()> {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey_wide.as_ptr()),
-                0,
+                None,
                 None,
                 REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
@@ -577,7 +577,7 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<()> {
             RegSetValueExW(
                 hkey,
                 PCWSTR(val_name_wide.as_ptr()),
-                0,
+                None,
                 REG_SZ,
                 Some(data_bytes),
             )
@@ -594,7 +594,7 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<()> {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey_wide.as_ptr()),
-                0,
+                None,
                 KEY_SET_VALUE,
                 &mut hkey,
             )

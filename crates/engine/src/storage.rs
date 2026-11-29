@@ -125,14 +125,12 @@ pub fn free_disk_space_bytes(dir: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 fn set_ntfs_sparse(file: &File, sparse: bool) -> Result<()> {
-    use windows::Win32::Foundation::{BOOLEAN, HANDLE};
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::{FILE_SET_SPARSE_BUFFER, FSCTL_SET_SPARSE};
 
     let handle = HANDLE(file.as_raw_handle());
-    let buf = FILE_SET_SPARSE_BUFFER {
-        SetSparse: BOOLEAN(if sparse { 1 } else { 0 }),
-    };
+    let buf = FILE_SET_SPARSE_BUFFER { SetSparse: sparse };
     let mut bytes_returned = 0u32;
     unsafe {
         DeviceIoControl(

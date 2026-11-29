@@ -487,7 +487,7 @@ fn register_windows_hkcu(manifest_path: &Path) -> Result<()> {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 PCWSTR(subkey_wide.as_ptr()),
-                0,
+                None,
                 None,
                 REG_OPTION_NON_VOLATILE,
                 KEY_WRITE,
@@ -499,7 +499,7 @@ fn register_windows_hkcu(manifest_path: &Path) -> Result<()> {
         if err.is_err() {
             bail!("Failed creating registry key {}: {:?}", subkey, err);
         }
-        let set_err = unsafe { RegSetValueExW(hkey, None, 0, REG_SZ, Some(val_bytes)) };
+        let set_err = unsafe { RegSetValueExW(hkey, None, None, REG_SZ, Some(val_bytes)) };
         unsafe {
             let _ = RegCloseKey(hkey);
         }
