@@ -388,11 +388,11 @@ fn parse_dash_mpd(xml: &str, base_url: &Url) -> Result<ParsedDash> {
         match ev {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let is_empty = matches!(ev, Ok(Event::Empty(_)));
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = e.name().as_ref().to_string();
                 let mut attrs = HashMap::new();
                 for a in e.attributes().flatten() {
-                    let k = String::from_utf8_lossy(a.key.as_ref()).to_string();
-                    let v = String::from_utf8_lossy(&a.value).to_string();
+                    let k = a.key.as_ref().to_string();
+                    let v = a.value.to_string();
                     attrs.insert(k, v);
                 }
 
@@ -500,8 +500,8 @@ fn parse_dash_mpd(xml: &str, base_url: &Url) -> Result<ParsedDash> {
                 }
             }
             Ok(Event::Text(e)) if in_base_url => {
-                let raw = String::from_utf8_lossy(e.as_ref());
-                let txt = quick_xml::escape::unescape(&raw)
+                let raw: &str = e.as_ref();
+                let txt = quick_xml::escape::unescape(raw)
                     .map(|s| s.trim().to_string())
                     .unwrap_or_else(|_| raw.trim().to_string());
                 if in_rep {
@@ -511,7 +511,7 @@ fn parse_dash_mpd(xml: &str, base_url: &Url) -> Result<ParsedDash> {
                 }
             }
             Ok(Event::End(ref e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let tag = e.name().as_ref().to_string();
                 match tag.as_str() {
                     "BaseURL" => in_base_url = false,
                     "SegmentTimeline" => in_seg_timeline = false,
