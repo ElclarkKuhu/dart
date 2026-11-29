@@ -1,0 +1,179 @@
+use anyhow::Result;
+use dart_engine::DownloadKind;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum IpcCommand {
+    AddDownload {
+        url: String,
+        filename: Option<String>,
+        headers: HashMap<String, String>,
+        kind: DownloadKind,
+    },
+    FocusWindow,
+}
+
+#[derive(Debug, Serialize)]
+struct IpcInfoFile {
+    port: u16,
+    token: String,
+    pid: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct Envelope {
+    token: String,
+    payload: serde_json::Value,
+}
+
+pub struct IpcBridge {
+    queue: Mutex<VecDeque<IpcCommand>>,
+}
+
+impl IpcBridge {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub fn push(&self, cmd: IpcCommand) {
+        self.queue.lock().push_back(cmd);
+    }
+
+    pub fn drain(&self) -> Vec<IpcCommand> {
+        let mut q = self.queue.lock();
+        q.drain(..).collect()
+    }
+}
+
+pub async fn start_ipc_server(data_dir: PathBuf, bridge: Arc<IpcBridge>) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+
+    std::fs::create_dir_all(&data_dir)?;
+    let ipc_path = data_dir.join("ipc.json");
+    let info = IpcInfoFile {
+        port,
+        token: token.clone(),
+        pid: std::process::id(),
+    };
+    std::fs::write(&ipc_path, serde_json::to_vec_pretty(&info)?)?;
+    info!("Dart IPC server listening on 127.0.0.1:{}", port);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let expected_token = token.clone();
+            let br = Arc::clone(&bridge);
+            tokio::spawn(async move {
+                let (reader_half, mut writer_half) = stream.into_split();
+                let mut reader = BufReader::new(reader_half);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
+                    return;
+                }
+                let resp = match serde_json::from_str::<Envelope>(line.trim()) {
+                    Ok(env) if env.token == expected_token => handle_payload(env.payload, &br),
+                    Ok(_) => serde_json::json!({ "ok": false, "error": "Unauthorized IPC token" }),
+                    Err(e) => {
+                        warn!("Invalid IPC message: {}", e);
+                        serde_json::json!({ "ok": false, "error": e.to_string() })
+                    }
+                };
+                let mut out = serde_json::to_vec(&resp).unwrap_or_default();
+                out.push(b'\n');
+                let _ = writer_half.write_all(&out).await;
+                let _ = writer_half.flush().await;
+            });
+        }
+    });
+
+    Ok(())
+}
+
+fn handle_payload(payload: serde_json::Value, bridge: &IpcBridge) -> serde_json::Value {
+    let msg_type = payload
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ping");
+
+    match msg_type {
+        "ping" => serde_json::json!({ "ok": true, "app": "Dart" }),
+        "focus" => {
+            bridge.push(IpcCommand::FocusWindow);
+            serde_json::json!({ "ok": true })
+        }
+        "add_download" | "add_stream" => {
+            let Some(url) = payload.get("url").and_then(|v| v.as_str()) else {
+                return serde_json::json!({ "ok": false, "error": "Missing URL" });
+            };
+            let filename = payload
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let headers: HashMap<String, String> = payload
+                .get("headers")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let kind = match payload.get("kind").and_then(|v| v.as_str()) {
+                Some("Hls") => DownloadKind::Hls,
+                Some("Dash") => DownloadKind::Dash,
+                _ => dart_engine::stream::detect_stream_kind(url, None)
+                    .unwrap_or(DownloadKind::Http),
+            };
+            bridge.push(IpcCommand::AddDownload {
+                url: url.to_string(),
+                filename,
+                headers,
+                kind,
+            });
+            serde_json::json!({ "ok": true })
+        }
+        other => serde_json::json!({ "ok": false, "error": format!("Unknown command: {other}") }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_ping_and_add_download_payloads() {
+        let bridge = IpcBridge::new();
+        let ping_resp = handle_payload(serde_json::json!({ "type": "ping" }), &bridge);
+        assert_eq!(ping_resp["ok"], true);
+
+        let add_resp = handle_payload(
+            serde_json::json!({
+                "type": "add_download",
+                "url": "https://cdn.example.com/video.m3u8",
+                "filename": "test.mp4",
+                "headers": { "Referer": "https://example.com" }
+            }),
+            &bridge,
+        );
+        assert_eq!(add_resp["ok"], true);
+
+        let cmds = bridge.drain();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            IpcCommand::AddDownload { url, kind, .. } => {
+                assert_eq!(url, "https://cdn.example.com/video.m3u8");
+                assert_eq!(*kind, DownloadKind::Hls);
+            }
+            _ => panic!("Expected AddDownload"),
+        }
+    }
+}

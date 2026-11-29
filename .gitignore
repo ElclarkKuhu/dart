@@ -1,0 +1,12 @@
+/target/
+**/*.rs.bk
+*.pdb
+/dist/
+*.dart.part
+*.dart.meta
+.dev-sha
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

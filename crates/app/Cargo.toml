@@ -1,0 +1,33 @@
+[package]
+name = "dart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dart-engine = { path = "../engine" }
+gpui-kit = { version = "0.11.0", default-features = false, features = ["component", "assets"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dirs.workspace = true
+parking_lot.workspace = true
+tray-icon = { version = "0.27", default-features = false }
+rfd = { version = "0.18", default-features = false }
+open = "5"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Registry",
+] }

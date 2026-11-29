@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0TZXIG2u59zDq+Ws1YGpQ0fy6PEQet8UesoPAN4LJTxX0ngf5wZOopWnJWc4B94Zf3T6gXl6asmo0rcED8Oipx7jkcdJi2rsFwsgPB+yWpKKgKVmTxt2Im2mCz/MX634g56xjaTeW5NHbzAM4maPNPQ5JB2EgiE/QQEcisSU/PVHTahvRLD4fsxnimZAWTAAo6WSelCRgMB9kq5C2ADLiF8P+vxZeO0ERiYDZgwuhzAtMPVGGRr4TeVhu/og93Z7kjd2TDBPjSv6Ta+HUUWr0889HCfzERafyxcmpRkWrQUuAapzHy+Z/MSzaLYvNYbo/5Dhu3O5zoNGJY30PJ3CBQIDAQAB",
+  "name": "Dart — Download Manager",
+  "version": "0.1.0",
+  "description": "High-speed multi-socket download capture, cookie/header handoff, and HLS/DASH media sniffer for Dart.",
+  "permissions": [
+    "downloads",
+    "cookies",
+    "webRequest",
+    "storage",
+    "activeTab",
+    "tabs",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

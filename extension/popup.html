@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Dart Extension</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="hdr">
+    <div class="brand">
+      <span class="brand-mark">➤</span>
+      <div>
+        <div class="title">Dart</div>
+        <div class="sub">Download Manager</div>
+      </div>
+    </div>
+    <span id="host-status" class="status-pill checking">Checking...</span>
+  </header>
+
+  <section id="pair-hint" class="card hint-card hidden">
+    <div class="hint-text">Open Dart desktop app once to auto-pair, then click Retry.</div>
+    <div class="hint-actions">
+      <button id="retry-host-btn" class="primary">Retry</button>
+      <button id="copy-id-btn" class="secondary">Copy ID</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row">
+      <label for="opt-intercept">Intercept browser downloads</label>
+      <input type="checkbox" id="opt-intercept" />
+    </div>
+    <div class="row">
+      <label for="opt-sniff">Sniff HLS / DASH / Video streams</label>
+      <input type="checkbox" id="opt-sniff" />
+    </div>
+    <div class="row">
+      <label for="opt-min-mb">Min intercept size (MB)</label>
+      <input type="number" id="opt-min-mb" min="0" max="5000" step="1" />
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="sec-title">Quick Send URL</div>
+    <div class="url-box">
+      <input type="url" id="manual-url" placeholder="https://example.com/file.zip" />
+      <button id="send-url-btn" class="primary">Download</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="sec-title">Detected Media on Tab (<span id="stream-count">0</span>)</div>
+    <div id="stream-list" class="stream-list">
+      <div class="empty">Play a video on this page to detect HLS/DASH streams.</div>
+    </div>
+  </section>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

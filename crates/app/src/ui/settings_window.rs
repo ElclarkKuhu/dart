@@ -1,0 +1,1132 @@
+use crate::platform::{
+    bring_window_to_front_once, is_auto_start_enabled, is_ffmpeg_available,
+    is_native_host_registered, register_native_host, set_auto_start_enabled,
+};
+use crate::ui::format::format_bytes;
+use crate::ui::icons::{
+    ICON_CHECK, ICON_FOLDER_OPEN, ICON_GAUGE, ICON_GLOBE, ICON_HARD_DRIVE, ICON_SLIDERS,
+    btn_icon, ui_icon,
+};
+use crate::ui::theme::{apply_native_theme, hex};
+use dart_engine::{DownloadManager, EngineSettings, UserAgentMode, default_data_dir};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use parking_lot::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    General,
+    Engine,
+    Network,
+    System,
+}
+
+impl SettingsSection {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Engine => "Engine & Speed",
+            Self::Network => "Network & Proxy",
+            Self::System => "System & Browser",
+        }
+    }
+
+    fn icon(&self) -> &'static str {
+        match self {
+            Self::General => ICON_SLIDERS,
+            Self::Engine => ICON_GAUGE,
+            Self::Network => ICON_GLOBE,
+            Self::System => ICON_HARD_DRIVE,
+        }
+    }
+}
+
+static SETTINGS_WIN: OnceLock<Mutex<Option<(AnyWindowHandle, Entity<SettingsWindow>)>>> =
+    OnceLock::new();
+
+fn settings_slot() -> &'static Mutex<Option<(AnyWindowHandle, Entity<SettingsWindow>)>> {
+    SETTINGS_WIN.get_or_init(|| Mutex::new(None))
+}
+
+pub fn open_settings_window(
+    manager: Arc<DownloadManager>,
+    section: SettingsSection,
+    cx: &mut App,
+) {
+    let existing = settings_slot().lock().clone();
+    if let Some((handle, entity)) = existing {
+        let updated = handle.update(cx, |_, window, cx| {
+            entity.update(cx, |win, cx| {
+                win.section = section;
+                win.refresh_system_status();
+                cx.notify();
+            });
+            window.activate_window();
+            bring_window_to_front_once(window);
+        });
+        if updated.is_ok() {
+            return;
+        }
+        *settings_slot().lock() = None;
+    }
+
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(740.0), px(540.0)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(640.0), px(460.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Settings - Dart".into()),
+            ..Default::default()
+        }),
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+
+    if let Ok((handle, entity)) = gpui_kit::open_window(opts, cx, move |window, cx| {
+        window.defer(cx, |window, _| {
+            bring_window_to_front_once(window);
+        });
+        cx.new(|cx| SettingsWindow::new(manager, section, window, cx))
+    }) {
+        *settings_slot().lock() = Some((handle, entity));
+    }
+}
+
+pub struct SettingsWindow {
+    manager: Arc<DownloadManager>,
+    section: SettingsSection,
+
+    dir_input: Entity<InputState>,
+    concurrent_input: Entity<InputState>,
+    conns_input: Entity<InputState>,
+    global_limit_input: Entity<InputState>,
+    retries_input: Entity<InputState>,
+    proxy_input: Entity<InputState>,
+    timeout_input: Entity<InputState>,
+    ext_id_input: Entity<InputState>,
+
+    auto_open: bool,
+    auto_close: bool,
+    minimize_tray: bool,
+    confirm_delete: bool,
+    overwrite: bool,
+    dual_stack: bool,
+    auto_verify: bool,
+    auto_start: bool,
+    ua_mode: UserAgentMode,
+    dark_mode: bool,
+
+    native_host_ok: bool,
+    ffmpeg_ok: bool,
+    note: Option<String>,
+}
+
+impl SettingsWindow {
+    pub fn new(
+        manager: Arc<DownloadManager>,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let s = manager.settings();
+
+        let dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(s.default_save_dir.to_string_lossy().to_string())
+        });
+        let concurrent_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(s.max_concurrent_downloads.to_string()));
+        let conns_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(s.default_max_connections.to_string()));
+        let global_limit_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0 = Unlimited")
+                .default_value(
+                    s.global_speed_limit_bps
+                        .map(|b| (b / 1024).to_string())
+                        .unwrap_or_else(|| "0".to_string()),
+                )
+        });
+        let retries_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(s.max_retries_per_worker.to_string()));
+        let proxy_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://127.0.0.1:7890 or socks5://127.0.0.1:1080 (blank = direct)")
+                .default_value(s.proxy_url.clone().unwrap_or_default())
+        });
+        let timeout_input =
+            cx.new(|cx| InputState::new(window, cx).default_value(s.connect_timeout_secs.to_string()));
+        let ext_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional extra Extension ID (blank = default Dart extension)")
+        });
+
+        Self {
+            manager,
+            section,
+            dir_input,
+            concurrent_input,
+            conns_input,
+            global_limit_input,
+            retries_input,
+            proxy_input,
+            timeout_input,
+            ext_id_input,
+            auto_open: s.auto_open_progress_dialog,
+            auto_close: s.auto_close_progress_dialog,
+            minimize_tray: s.minimize_to_tray,
+            confirm_delete: s.confirm_delete_file,
+            overwrite: s.overwrite_existing,
+            dual_stack: s.enable_dual_stack,
+            auto_verify: s.auto_verify_checksum,
+            auto_start: is_auto_start_enabled(),
+            ua_mode: s.user_agent_mode,
+            dark_mode: s.dark_mode,
+            native_host_ok: is_native_host_registered(),
+            ffmpeg_ok: is_ffmpeg_available(),
+            note: None,
+        }
+    }
+
+    fn refresh_system_status(&mut self) {
+        self.auto_start = is_auto_start_enabled();
+        self.native_host_ok = is_native_host_registered();
+        self.ffmpeg_ok = is_ffmpeg_available();
+    }
+
+    fn load_from(&mut self, s: &EngineSettings, window: &mut Window, cx: &mut Context<Self>) {
+        self.auto_open = s.auto_open_progress_dialog;
+        self.auto_close = s.auto_close_progress_dialog;
+        self.minimize_tray = s.minimize_to_tray;
+        self.confirm_delete = s.confirm_delete_file;
+        self.overwrite = s.overwrite_existing;
+        self.dual_stack = s.enable_dual_stack;
+        self.auto_verify = s.auto_verify_checksum;
+        self.ua_mode = s.user_agent_mode;
+        self.dark_mode = s.dark_mode;
+
+        self.dir_input.update(cx, |st, cx| {
+            st.set_value(s.default_save_dir.to_string_lossy().to_string(), window, cx)
+        });
+        self.concurrent_input.update(cx, |st, cx| {
+            st.set_value(s.max_concurrent_downloads.to_string(), window, cx)
+        });
+        self.conns_input.update(cx, |st, cx| {
+            st.set_value(s.default_max_connections.to_string(), window, cx)
+        });
+        self.global_limit_input.update(cx, |st, cx| {
+            st.set_value(
+                s.global_speed_limit_bps
+                    .map(|b| (b / 1024).to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+                window,
+                cx,
+            )
+        });
+        self.retries_input.update(cx, |st, cx| {
+            st.set_value(s.max_retries_per_worker.to_string(), window, cx)
+        });
+        self.proxy_input.update(cx, |st, cx| {
+            st.set_value(s.proxy_url.clone().unwrap_or_default(), window, cx)
+        });
+        self.timeout_input.update(cx, |st, cx| {
+            st.set_value(s.connect_timeout_secs.to_string(), window, cx)
+        });
+    }
+
+    fn apply_and_save(&mut self, close_after: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let dir_str = self.dir_input.read(cx).value().trim().to_string();
+        let default_save_dir = if dir_str.is_empty() {
+            EngineSettings::default().default_save_dir
+        } else {
+            PathBuf::from(dir_str)
+        };
+        let max_concurrent_downloads = self
+            .concurrent_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(3)
+            .clamp(1, 16);
+        let default_max_connections = self
+            .conns_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u8>()
+            .unwrap_or(16)
+            .clamp(1, 32);
+        let global_kbps = self
+            .global_limit_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0);
+        let global_speed_limit_bps = if global_kbps == 0 {
+            None
+        } else {
+            Some(global_kbps * 1024)
+        };
+        let max_retries_per_worker = self
+            .retries_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(5)
+            .clamp(1, 20);
+        let connect_timeout_secs = self
+            .timeout_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(15)
+            .clamp(5, 120);
+        let proxy_url = Some(self.proxy_input.read(cx).value().trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if let Err(e) = set_auto_start_enabled(self.auto_start) {
+            self.note = Some(format!("Startup registry error: {e}"));
+        }
+
+        let new_settings = EngineSettings {
+            default_save_dir,
+            max_concurrent_downloads,
+            default_max_connections,
+            global_speed_limit_bps,
+            auto_open_progress_dialog: self.auto_open,
+            minimize_to_tray: self.minimize_tray,
+            dark_mode: self.dark_mode,
+            auto_close_progress_dialog: self.auto_close,
+            confirm_delete_file: self.confirm_delete,
+            enable_dual_stack: self.dual_stack,
+            proxy_url,
+            user_agent_mode: self.ua_mode,
+            connect_timeout_secs,
+            max_retries_per_worker,
+            overwrite_existing: self.overwrite,
+            auto_verify_checksum: self.auto_verify,
+        };
+
+        match self.manager.update_settings(new_settings) {
+            Ok(()) => {
+                apply_native_theme(self.dark_mode, cx);
+                self.note = Some("Settings saved.".to_string());
+                if close_after {
+                    *settings_slot().lock() = None;
+                    window.remove_window();
+                } else {
+                    cx.notify();
+                }
+                true
+            }
+            Err(e) => {
+                self.note = Some(format!("Failed saving settings: {e}"));
+                cx.notify();
+                false
+            }
+        }
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let bg = theme.background;
+        let sidebar_bg = theme.sidebar;
+        let card_bg = theme.secondary;
+        let border_col = theme.border;
+        let muted = theme.muted_foreground;
+        let fg = theme.foreground;
+        let primary = theme.primary;
+        let accent_bg = theme.list_active;
+
+        let sections = [
+            SettingsSection::General,
+            SettingsSection::Engine,
+            SettingsSection::Network,
+            SettingsSection::System,
+        ];
+
+        let nav_items: Vec<AnyElement> = sections
+            .into_iter()
+            .map(|sec| {
+                let active = self.section == sec;
+                div()
+                    .id(SharedString::from(format!("set-nav-{:?}", sec)))
+                    .h(px(32.0))
+                    .px_2p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .relative()
+                    .when(active, |d| d.bg(accent_bg))
+                    .when(!active, |d| d.hover(|h| h.bg(theme.sidebar_accent)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = sec;
+                        this.note = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .h_full()
+                            .items_center()
+                            .gap_2()
+                            .when(active, |row| {
+                                row.child(
+                                    div()
+                                        .w(px(3.0))
+                                        .h(px(16.0))
+                                        .rounded_full()
+                                        .bg(primary),
+                                )
+                            })
+                            .when(!active, |row| row.child(div().w(px(3.0))))
+                            .child(ui_icon(
+                                sec.icon(),
+                                14.0,
+                                if active { primary } else { muted },
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .child(sec.label()),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let body = self.render_section_body(card_bg, border_col, muted, cx);
+
+        v_flex()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        v_flex()
+                            .w(px(192.0))
+                            .h_full()
+                            .bg(sidebar_bg)
+                            .border_r_1()
+                            .border_color(border_col)
+                            .p_2p5()
+                            .gap_1()
+                            .children(nav_items),
+                    )
+                    .child(
+                        div()
+                            .id("settings-scroll-pane")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scrollbar()
+                            .p_5()
+                            .child(body),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px_5()
+                    .py_2p5()
+                    .bg(sidebar_bg)
+                    .border_t_1()
+                    .border_color(border_col)
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                Button::new("set-reset-def")
+                                    .ghost()
+                                    .small()
+                                    .label("Reset Defaults")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let def = EngineSettings::default();
+                                        this.load_from(&def, window, cx);
+                                        this.note =
+                                            Some("Defaults loaded — click Save or Apply.".into());
+                                        cx.notify();
+                                    })),
+                            )
+                            .when_some(self.note.clone(), |this, n| {
+                                this.child(div().text_xs().text_color(primary).child(n))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("set-cancel-btn")
+                                    .secondary()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(|_, window, _| {
+                                        *settings_slot().lock() = None;
+                                        window.remove_window();
+                                    }),
+                            )
+                            .child(
+                                Button::new("set-apply-btn")
+                                    .secondary()
+                                    .small()
+                                    .label("Apply")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_and_save(false, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("set-save-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(btn_icon(ICON_CHECK))
+                                    .label("Save")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_and_save(true, window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl SettingsWindow {
+    fn render_section_body(
+        &self,
+        card_bg: Hsla,
+        border_col: Hsla,
+        muted: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match self.section {
+            SettingsSection::General => v_flex()
+                .gap_3()
+                .child(section_heading("General", muted))
+                .child(
+                    v_flex()
+                        .p_3()
+                        .rounded_md()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .gap_1p5()
+                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Default Save Folder"))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&self.dir_input).small()))
+                                .child(
+                                    Button::new("set-browse-dir")
+                                        .secondary()
+                                        .small()
+                                        .icon(btn_icon(ICON_FOLDER_OPEN))
+                                        .label("Browse...")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(folder) =
+                                                rfd::FileDialog::new().pick_folder()
+                                            {
+                                                this.dir_input.update(cx, |st, cx| {
+                                                    st.set_value(
+                                                        folder.to_string_lossy().to_string(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .px_3()
+                        .py_2p5()
+                        .rounded_md()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Appearance"))
+                                .child(div().text_xs().text_color(muted).child("Switch between Windows dark and light surfaces")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("theme-dark-btn")
+                                        .xsmall()
+                                        .with_variant(if self.dark_mode {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .label("Dark")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dark_mode = true;
+                                            apply_native_theme(true, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("theme-light-btn")
+                                        .xsmall()
+                                        .with_variant(if !self.dark_mode {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .label("Light")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dark_mode = false;
+                                            apply_native_theme(false, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(setting_switch_row(
+                    "sw-auto-open",
+                    "Open progress window when a download starts",
+                    "Automatically opens the pop-out transfer window",
+                    self.auto_open,
+                    card_bg,
+                    border_col,
+                    muted,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.auto_open = *checked;
+                        cx.notify();
+                    }),
+                ))
+                .child(setting_switch_row(
+                    "sw-auto-close",
+                    "Close progress window when finished",
+                    "Automatically dismisses the pop-out window on completion",
+                    self.auto_close,
+                    card_bg,
+                    border_col,
+                    muted,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.auto_close = *checked;
+                        cx.notify();
+                    }),
+                ))
+                .child(setting_switch_row(
+                    "sw-overwrite",
+                    "Overwrite existing files",
+                    "Replace destination file instead of creating filename (1), (2), ...",
+                    self.overwrite,
+                    card_bg,
+                    border_col,
+                    muted,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.overwrite = *checked;
+                        cx.notify();
+                    }),
+                ))
+                .child(setting_switch_row(
+                    "sw-confirm-del",
+                    "Confirm before deleting file from disk",
+                    "Show a confirmation alert before permanently deleting files from disk",
+                    self.confirm_delete,
+                    card_bg,
+                    border_col,
+                    muted,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.confirm_delete = *checked;
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element(),
+
+            SettingsSection::Engine => {
+                let conc_cur = self
+                    .concurrent_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(0);
+                let conns_cur = self
+                    .conns_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u8>()
+                    .unwrap_or(0);
+                let cap_cur = self
+                    .global_limit_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(u64::MAX);
+
+                let conc_presets: Vec<_> = [1usize, 2, 3, 5, 8]
+                    .into_iter()
+                    .map(|n| {
+                        Button::new(SharedString::from(format!("s-conc-{n}")))
+                            .xsmall()
+                            .with_variant(if conc_cur == n {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .label(n.to_string())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.concurrent_input
+                                    .update(cx, |st, cx| st.set_value(n.to_string(), window, cx));
+                                cx.notify();
+                            }))
+                    })
+                    .collect();
+
+                let conns_presets: Vec<_> = [4u8, 8, 16, 24, 32]
+                    .into_iter()
+                    .map(|n| {
+                        Button::new(SharedString::from(format!("s-conns-{n}")))
+                            .xsmall()
+                            .with_variant(if conns_cur == n {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .label(n.to_string())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.conns_input
+                                    .update(cx, |st, cx| st.set_value(n.to_string(), window, cx));
+                                cx.notify();
+                            }))
+                    })
+                    .collect();
+
+                let cap_presets: Vec<_> = [
+                    (0u64, "Unlimited"),
+                    (5120, "5 MB/s"),
+                    (10240, "10 MB/s"),
+                    (25600, "25 MB/s"),
+                    (51200, "50 MB/s"),
+                ]
+                .into_iter()
+                .map(|(kbps, lbl)| {
+                    Button::new(SharedString::from(format!("s-cap-{kbps}")))
+                        .xsmall()
+                        .with_variant(if cap_cur == kbps {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(lbl)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.global_limit_input
+                                .update(cx, |st, cx| st.set_value(kbps.to_string(), window, cx));
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+                v_flex()
+                    .gap_3()
+                    .child(section_heading("Engine & Speed", muted))
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Max Concurrent Downloads"))
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .children(conc_presets)
+                                            .child(div().w(px(54.0)).child(Input::new(&self.concurrent_input).xsmall())),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Connections per Download"))
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .children(conns_presets)
+                                            .child(div().w(px(54.0)).child(Input::new(&self.conns_input).xsmall())),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Global Speed Limit (KB/s, 0 = Unlimited)"))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family("Consolas")
+                                                    .text_color(muted)
+                                                    .child(if cap_cur == 0 || cap_cur == u64::MAX {
+                                                        "Unlimited".to_string()
+                                                    } else {
+                                                        format!("{}/s", format_bytes(cap_cur * 1024))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .children(cap_presets)
+                                            .child(div().flex_1().child(Input::new(&self.global_limit_input).xsmall())),
+                                    ),
+                            ),
+                    )
+                    .child(setting_switch_row(
+                        "sw-dual-stack",
+                        "Dual-stack IPv4 + IPv6 connection spreading",
+                        "Distribute workers across resolved IPv6 and IPv4 addresses when available",
+                        self.dual_stack,
+                        card_bg,
+                        border_col,
+                        muted,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.dual_stack = *checked;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(setting_switch_row(
+                        "sw-auto-verify",
+                        "Auto-verify checksums on completion",
+                        "Automatically check MD5/SHA-256 when an expected hash was provided",
+                        self.auto_verify,
+                        card_bg,
+                        border_col,
+                        muted,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.auto_verify = *checked;
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element()
+            }
+
+            SettingsSection::Network => {
+                let ua_buttons: Vec<_> = [
+                    UserAgentMode::Auto,
+                    UserAgentMode::Dart,
+                    UserAgentMode::Chrome,
+                ]
+                .into_iter()
+                .map(|m| {
+                    Button::new(SharedString::from(format!("net-ua-{:?}", m)))
+                        .small()
+                        .with_variant(if self.ua_mode == m {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(m.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ua_mode = m;
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+                v_flex()
+                    .gap_3()
+                    .child(section_heading("Network & Proxy", muted))
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_1p5()
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Proxy URL (HTTP / HTTPS / SOCKS5)"))
+                            .child(Input::new(&self.proxy_input).small())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Leave empty to use direct connection / Windows system proxy."),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_1p5()
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("User-Agent"))
+                            .child(h_flex().gap_1p5().flex_wrap().children(ua_buttons)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(card_bg)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .gap_1p5()
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Connect Timeout (5–120 sec)"))
+                                    .child(Input::new(&self.timeout_input).small()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(card_bg)
+                                    .border_1()
+                                    .border_color(border_col)
+                                    .gap_1p5()
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Max Retries per Worker (1–20)"))
+                                    .child(Input::new(&self.retries_input).small()),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
+            SettingsSection::System => v_flex()
+                .gap_3()
+                .child(section_heading("System & Browser", muted))
+                .child(setting_switch_row(
+                    "sw-startup",
+                    "Start Dart with Windows",
+                    "Launch minimized-ready on Windows sign-in via HKCU Run key",
+                    self.auto_start,
+                    card_bg,
+                    border_col,
+                    muted,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.auto_start = *checked;
+                        cx.notify();
+                    }),
+                ))
+                .child(setting_switch_row(
+                    "sw-tray",
+                    "Keep running in system tray",
+                    "Stay active in the notification area for Chrome/Edge/Brave captures",
+                    self.minimize_tray,
+                    card_bg,
+                    border_col,
+                    muted,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.minimize_tray = *checked;
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    v_flex()
+                        .p_3()
+                        .rounded_md()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Browser Native Messaging & Stream Tools"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(status_badge(
+                                            if self.native_host_ok {
+                                                "Host Registered"
+                                            } else {
+                                                "Host Not Registered"
+                                            },
+                                            self.native_host_ok,
+                                        ))
+                                        .child(status_badge(
+                                            if self.ffmpeg_ok {
+                                                "FFmpeg Ready"
+                                            } else {
+                                                "FFmpeg Missing"
+                                            },
+                                            self.ffmpeg_ok,
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Auto-paired on startup. Load the extension folder in Chrome, Edge, or Brave — no Extension ID needed."),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&self.ext_id_input).small()))
+                                .child(
+                                    Button::new("set-reg-host")
+                                        .secondary()
+                                        .small()
+                                        .label(if self.native_host_ok {
+                                            "Re-register Host"
+                                        } else {
+                                            "Register Native Host"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let ext_id = this
+                                                .ext_id_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            let extra = (!ext_id.is_empty()).then_some(ext_id.as_str());
+                                            match register_native_host(extra) {
+                                                Ok(path) => {
+                                                    this.native_host_ok = is_native_host_registered();
+                                                    this.note = Some(format!(
+                                                        "Registered: {}",
+                                                        path.display()
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    this.note = Some(format!(
+                                                        "Registration failed: {e}"
+                                                    ));
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(format!("Data: {}", default_data_dir().display())),
+                                )
+                                .child(
+                                    Button::new("set-open-data")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(btn_icon(ICON_FOLDER_OPEN))
+                                        .label("Open Folder")
+                                        .on_click(|_, _, _| {
+                                            let _ = open::that_detached(default_data_dir());
+                                        }),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        }
+    }
+}
+
+fn section_heading(title: &'static str, _muted: Hsla) -> impl IntoElement {
+    div()
+        .text_base()
+        .font_weight(FontWeight::SEMIBOLD)
+        .pb_0p5()
+        .child(title)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setting_switch_row(
+    id: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    checked: bool,
+    bg: Hsla,
+    border_col: Hsla,
+    muted: Hsla,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(bg)
+        .border_1()
+        .border_color(border_col)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_xs().text_color(muted).child(desc)),
+        )
+        .child(Switch::new(id).small().checked(checked).on_click(on_click))
+}
+
+fn status_badge(label: &'static str, ok: bool) -> impl IntoElement {
+    let col = if ok { hex(0x2EA067) } else { hex(0xD9822B) };
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .bg(col.opacity(0.15))
+        .text_color(col)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label)
+}

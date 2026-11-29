@@ -1,0 +1,141 @@
+name: Dev Build & Test
+
+on:
+  push:
+    branches:
+      - dev
+  pull_request:
+    branches:
+      - dev
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dev-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Windows Test & Release Build
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Package dev build and manifest
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path dist) { Remove-Item dist -Recurse -Force }
+          New-Item -ItemType Directory -Path dist\dart -Force | Out-Null
+
+          Copy-Item target\release\dart.exe dist\dart\
+          Copy-Item target\release\dart-cli.exe dist\dart\
+          Copy-Item target\release\dart-native-host.exe dist\dart\
+          Copy-Item LICENSE dist\dart\
+          Copy-Item README.md dist\dart\
+          Copy-Item extension dist\dart\extension -Recurse
+
+          $zipPath = "dist\dart-dev-win64.zip"
+          Compress-Archive -Path "dist\dart\*" -DestinationPath $zipPath -Force
+
+          $sha256 = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $commitSha = $env:GITHUB_SHA
+          $shortSha = $commitSha.Substring(0, [Math]::Min(7, $commitSha.Length))
+          $commitSubject = (git log -1 --pretty=%s $commitSha).Trim()
+          $builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $repo = $env:GITHUB_REPOSITORY
+          $downloadUrl = "https://github.com/$repo/releases/download/dev-latest/dart-dev-win64.zip"
+
+          $manifest = [ordered]@{
+            channel        = "dev"
+            tag            = "dev-latest"
+            commit         = $commitSha
+            short_commit   = $shortSha
+            commit_message = $commitSubject
+            built_at       = $builtAt
+            asset          = "dart-dev-win64.zip"
+            sha256         = $sha256
+            download_url   = $downloadUrl
+          }
+
+          $manifest | ConvertTo-Json -Depth 3 | Set-Content -Path "dist\manifest.json" -Encoding UTF8
+          Get-Content "dist\manifest.json"
+
+      - name: Upload workflow artifact
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')
+        uses: actions/upload-artifact@v4
+        with:
+          name: dart-dev-win64
+          path: |
+            dist/dart-dev-win64.zip
+            dist/manifest.json
+          retention-days: 7
+
+      - name: Publish rolling dev-latest pre-release
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commitSha = $env:GITHUB_SHA
+          $shortSha = $commitSha.Substring(0, [Math]::Min(7, $commitSha.Length))
+          $commitSubject = (git log -1 --pretty=%s $commitSha).Trim()
+          $sha256 = (Get-FileHash "dist\dart-dev-win64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f dev-latest $commitSha
+          git push -f origin dev-latest
+
+          $title = "Dart Dev ($shortSha)"
+          $notes = @(
+            "Automated rolling dev build from branch ``dev``."
+            ""
+            "- **Commit:** ``$commitSha``"
+            "- **Change:** $commitSubject"
+            "- **Built:** $builtAt"
+            "- **SHA-256 (``dart-dev-win64.zip``):** ``$sha256``"
+            ""
+            "Run ``.\scripts\update-dev.ps1`` (or ``.\scripts\update-dev.ps1 -Watch``) locally to pull and launch the latest build automatically."
+          ) -join "`n"
+
+          $notesFile = "dist\release-notes.md"
+          $notes | Set-Content -Path $notesFile -Encoding UTF8
+
+          $prevErrPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view dev-latest *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevErrPref
+
+          if ($releaseExists) {
+            gh release edit dev-latest --prerelease --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+            gh release upload dev-latest "dist\dart-dev-win64.zip" "dist\manifest.json" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          } else {
+            gh release create dev-latest "dist\dart-dev-win64.zip" "dist\manifest.json" --prerelease --title $title --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

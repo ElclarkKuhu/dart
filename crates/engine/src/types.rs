@@ -1,0 +1,406 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use uuid::Uuid;
+
+pub type DownloadId = Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadKind {
+    Http,
+    Hls,
+    Dash,
+}
+
+impl Default for DownloadKind {
+    fn default() -> Self {
+        Self::Http
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadStatus {
+    Queued,
+    Probing,
+    Downloading,
+    Paused,
+    Muxing,
+    Completed,
+    Failed(String),
+    Cancelled,
+}
+
+impl DownloadStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Probing | Self::Downloading | Self::Muxing)
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled)
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Probing => "Probing",
+            Self::Downloading => "Downloading",
+            Self::Paused => "Paused",
+            Self::Muxing => "Muxing",
+            Self::Completed => "Completed",
+            Self::Failed(_) => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkerState {
+    Connecting,
+    Downloading,
+    Stealing,
+    Throttled,
+    Retrying,
+    Done,
+}
+
+impl WorkerState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting",
+            Self::Downloading => "Downloading",
+            Self::Stealing => "Stealing",
+            Self::Throttled => "Throttled",
+            Self::Retrying => "Retrying",
+            Self::Done => "Done",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChecksumStatus {
+    Verifying,
+    Verified { algorithm: String, digest: String },
+    Mismatch { algorithm: String, expected: String, actual: String },
+    Error(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadRequest {
+    pub url: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    pub filename: Option<String>,
+    pub save_dir: PathBuf,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: u8,
+    pub speed_limit_bps: Option<u64>,
+    pub expected_checksum: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_start: bool,
+    pub kind: Option<DownloadKind>,
+    pub selected_variant: Option<String>,
+}
+
+fn default_max_connections() -> u8 {
+    16
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl DownloadRequest {
+    pub fn new(url: impl Into<String>, save_dir: PathBuf) -> Self {
+        Self {
+            url: url.into(),
+            headers: HashMap::new(),
+            filename: None,
+            save_dir,
+            max_connections: 16,
+            speed_limit_bps: None,
+            expected_checksum: None,
+            auto_start: true,
+            kind: None,
+            selected_variant: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerSnapshot {
+    pub id: u32,
+    pub start: u64,
+    pub current: u64,
+    pub end: u64,
+    pub speed_bps: u64,
+    pub state: WorkerState,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    #[serde(default)]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub is_ipv6: Option<bool>,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub http_ttfb_ms: Option<u64>,
+    #[serde(default)]
+    pub cdn: Option<String>,
+    #[serde(default)]
+    pub pop_code: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+}
+
+fn format_ms_value(ms: u64) -> String {
+    if ms == 0 {
+        "<1 ms".to_string()
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+impl ServerInfo {
+    pub fn is_empty(&self) -> bool {
+        self.ip.is_none()
+            && self.rtt_ms.is_none()
+            && self.http_ttfb_ms.is_none()
+            && self.cdn.is_none()
+            && self.pop_code.is_none()
+            && self.location.is_none()
+    }
+
+    pub fn effective_rtt_ms(&self) -> Option<u64> {
+        self.rtt_ms.or(self.http_ttfb_ms)
+    }
+
+    pub fn format_rtt(&self) -> Option<String> {
+        if let Some(rtt) = self.rtt_ms {
+            Some(format_ms_value(rtt))
+        } else {
+            self.http_ttfb_ms
+                .map(|ttfb| format!("~{} (TTFB)", format_ms_value(ttfb)))
+        }
+    }
+
+    pub fn format_rtt_detailed(&self) -> Option<String> {
+        match (self.rtt_ms, self.http_ttfb_ms) {
+            (Some(rtt), Some(ttfb)) => Some(format!(
+                "{} (TCP) • {} (TTFB)",
+                format_ms_value(rtt),
+                format_ms_value(ttfb)
+            )),
+            (Some(rtt), None) => Some(format!("{} (TCP)", format_ms_value(rtt))),
+            (None, Some(ttfb)) => Some(format!("{} (TTFB)", format_ms_value(ttfb))),
+            (None, None) => None,
+        }
+    }
+
+    pub fn location_label(&self) -> Option<String> {
+        match (self.location.as_deref(), self.pop_code.as_deref()) {
+            (Some(loc), Some(code)) => Some(format!("{loc} ({code})")),
+            (None, Some(code)) => Some(code.to_string()),
+            (Some(loc), None) => Some(loc.to_string()),
+            (None, None) => None,
+        }
+    }
+
+    pub fn compact_badge(&self) -> Option<String> {
+        let place = self
+            .pop_code
+            .as_deref()
+            .or(self.location.as_deref())
+            .or(self.cdn.as_deref());
+        let rtt = self.effective_rtt_ms().map(format_ms_value);
+        match (place, rtt) {
+            (Some(p), Some(r)) => Some(format!("{p} · {r}")),
+            (Some(p), None) => Some(p.to_string()),
+            (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
+    }
+
+    pub fn summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        let loc_cdn = match (self.location_label(), self.cdn.as_deref()) {
+            (Some(loc), Some(cdn)) => Some(format!("{loc} · {cdn}")),
+            (Some(loc), None) => Some(loc),
+            (None, Some(cdn)) => Some(cdn.to_string()),
+            (None, None) => None,
+        };
+        if let Some(lc) = loc_cdn {
+            parts.push(lc);
+        }
+        if let Some(rtt) = self.format_rtt() {
+            parts.push(rtt);
+        }
+        if let Some(ip) = self.ip.as_deref() {
+            parts.push(ip.to_string());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" • "))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadSnapshot {
+    pub id: DownloadId,
+    pub kind: DownloadKind,
+    pub filename: String,
+    #[serde(default)]
+    pub explicit_filename: bool,
+    pub url: String,
+    pub final_url: Option<String>,
+    pub save_dir: PathBuf,
+    pub save_path: PathBuf,
+    pub status: DownloadStatus,
+    pub total_bytes: Option<u64>,
+    pub downloaded_bytes: u64,
+    pub instant_speed_bps: u64,
+    pub avg_speed_bps: u64,
+    pub eta_secs: Option<u64>,
+    pub resumable: bool,
+    pub active_connections: u8,
+    pub target_connections: u8,
+    pub max_connections: u8,
+    pub speed_limit_bps: Option<u64>,
+    pub completed_ranges: Vec<(u64, u64)>,
+    pub workers: Vec<WorkerSnapshot>,
+    pub speed_history: Vec<u64>,
+    pub checksum_result: Option<ChecksumStatus>,
+    pub expected_checksum: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub headers: HashMap<String, String>,
+    pub selected_variant: Option<String>,
+    pub segments_total: Option<usize>,
+    pub segments_done: Option<usize>,
+    #[serde(default)]
+    pub server_info: Option<ServerInfo>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UserAgentMode {
+    #[default]
+    Auto,
+    #[serde(alias = "BoltDm")]
+    Dart,
+    Chrome,
+}
+
+impl UserAgentMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Smart Fallback)",
+            Self::Dart => "Dart/0.1",
+            Self::Chrome => "Chrome Desktop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSettings {
+    pub default_save_dir: PathBuf,
+    pub max_concurrent_downloads: usize,
+    pub default_max_connections: u8,
+    pub global_speed_limit_bps: Option<u64>,
+    pub auto_open_progress_dialog: bool,
+    pub minimize_to_tray: bool,
+    pub dark_mode: bool,
+    #[serde(default)]
+    pub auto_close_progress_dialog: bool,
+    #[serde(default = "default_true")]
+    pub confirm_delete_file: bool,
+    #[serde(default = "default_true")]
+    pub enable_dual_stack: bool,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub user_agent_mode: UserAgentMode,
+    #[serde(default = "default_timeout_secs")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_max_retries")]
+    pub max_retries_per_worker: u32,
+    #[serde(default)]
+    pub overwrite_existing: bool,
+    #[serde(default = "default_true")]
+    pub auto_verify_checksum: bool,
+}
+
+fn default_timeout_secs() -> u64 {
+    15
+}
+
+fn default_max_retries() -> u32 {
+    5
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        let downloads_dir = dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            default_save_dir: downloads_dir,
+            max_concurrent_downloads: 3,
+            default_max_connections: 16,
+            global_speed_limit_bps: None,
+            auto_open_progress_dialog: true,
+            minimize_to_tray: true,
+            dark_mode: true,
+            auto_close_progress_dialog: false,
+            confirm_delete_file: true,
+            enable_dual_stack: true,
+            proxy_url: None,
+            user_agent_mode: UserAgentMode::Auto,
+            connect_timeout_secs: 15,
+            max_retries_per_worker: 5,
+            overwrite_existing: false,
+            auto_verify_checksum: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub final_url: String,
+    pub filename: String,
+    pub total_size: Option<u64>,
+    pub supports_range: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_type: Option<String>,
+    pub http1_supported: bool,
+    pub effective_user_agent: String,
+    #[serde(default)]
+    pub resolved_addrs: Vec<std::net::SocketAddr>,
+    #[serde(default)]
+    pub server_info: Option<ServerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamVariant {
+    pub id: String,
+    pub label: String,
+    pub bandwidth: Option<u64>,
+    pub resolution: Option<String>,
+    pub codecs: Option<String>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamProbe {
+    pub kind: DownloadKind,
+    pub url: String,
+    pub suggested_filename: String,
+    pub variants: Vec<StreamVariant>,
+    pub is_live: bool,
+}

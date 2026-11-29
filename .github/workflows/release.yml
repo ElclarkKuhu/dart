@@ -1,0 +1,63 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Package release zip and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if (Test-Path dist) { Remove-Item dist -Recurse -Force }
+          New-Item -ItemType Directory -Path dist\dart -Force | Out-Null
+
+          Copy-Item target\release\dart.exe dist\dart\
+          Copy-Item target\release\dart-cli.exe dist\dart\
+          Copy-Item target\release\dart-native-host.exe dist\dart\
+          Copy-Item LICENSE dist\dart\
+          Copy-Item README.md dist\dart\
+          Copy-Item extension dist\dart\extension -Recurse
+
+          $zipName = "dart-$tag-win64.zip"
+          $zipPath = "dist\$zipName"
+          Compress-Archive -Path "dist\dart\*" -DestinationPath $zipPath -Force
+
+          $sha256 = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha256  $zipName" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $zipPath = "dist\dart-$tag-win64.zip"
+          gh release create $tag $zipPath "dist\SHA256SUMS.txt" --title "Dart $tag" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
