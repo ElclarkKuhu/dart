@@ -17,8 +17,6 @@ default-members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["Dart Contributors"]
-repository = "https://github.com/ElclarkKuhu/dart"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
