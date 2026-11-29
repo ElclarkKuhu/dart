@@ -4,11 +4,16 @@ use crate::platform::{
 };
 use crate::ui::format::format_bytes;
 use crate::ui::icons::{
-    ICON_CHECK, ICON_FOLDER_OPEN, ICON_GAUGE, ICON_GLOBE, ICON_HARD_DRIVE, ICON_SLIDERS,
-    btn_icon, ui_icon,
+    ICON_CHECK, ICON_DOWNLOAD, ICON_EXTERNAL_LINK, ICON_FOLDER_OPEN, ICON_GAUGE, ICON_GLOBE,
+    ICON_HARD_DRIVE, ICON_ROTATE_CW, ICON_SLIDERS, btn_icon, ui_icon,
 };
 use crate::ui::theme::{apply_native_theme, hex};
-use dart_engine::{DownloadManager, EngineSettings, UserAgentMode, default_data_dir};
+use crate::updater_state::{AppUpdater, UiUpdateStatus};
+use dart_engine::updater::{current_build_summary, current_install_dir, is_install_dir_writable};
+use dart_engine::{
+    DownloadManager, EngineSettings, UpdateChannel, UserAgentMode, default_data_dir,
+};
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -19,6 +24,7 @@ use gpui_kit::*;
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -26,6 +32,7 @@ pub enum SettingsSection {
     Engine,
     Network,
     System,
+    Updates,
 }
 
 impl SettingsSection {
@@ -35,6 +42,7 @@ impl SettingsSection {
             Self::Engine => "Engine & Speed",
             Self::Network => "Network & Proxy",
             Self::System => "System & Browser",
+            Self::Updates => "Updates",
         }
     }
 
@@ -44,6 +52,7 @@ impl SettingsSection {
             Self::Engine => ICON_GAUGE,
             Self::Network => ICON_GLOBE,
             Self::System => ICON_HARD_DRIVE,
+            Self::Updates => ICON_ROTATE_CW,
         }
     }
 }
@@ -57,6 +66,8 @@ fn settings_slot() -> &'static Mutex<Option<(AnyWindowHandle, Entity<SettingsWin
 
 pub fn open_settings_window(
     manager: Arc<DownloadManager>,
+    rt: tokio::runtime::Handle,
+    updater: Arc<AppUpdater>,
     section: SettingsSection,
     cx: &mut App,
 ) {
@@ -97,7 +108,7 @@ pub fn open_settings_window(
         window.defer(cx, |window, _| {
             bring_window_to_front_once(window);
         });
-        cx.new(|cx| SettingsWindow::new(manager, section, window, cx))
+        cx.new(|cx| SettingsWindow::new(manager, rt, updater, section, window, cx))
     }) {
         *settings_slot().lock() = Some((handle, entity));
     }
@@ -105,6 +116,9 @@ pub fn open_settings_window(
 
 pub struct SettingsWindow {
     manager: Arc<DownloadManager>,
+    rt: tokio::runtime::Handle,
+    updater: Arc<AppUpdater>,
+    last_updater_rev: u64,
     section: SettingsSection,
 
     dir_input: Entity<InputState>,
@@ -124,6 +138,8 @@ pub struct SettingsWindow {
     dual_stack: bool,
     auto_verify: bool,
     auto_start: bool,
+    auto_check_updates: bool,
+    update_channel: UpdateChannel,
     ua_mode: UserAgentMode,
     dark_mode: bool,
 
@@ -135,6 +151,8 @@ pub struct SettingsWindow {
 impl SettingsWindow {
     pub fn new(
         manager: Arc<DownloadManager>,
+        rt: tokio::runtime::Handle,
+        updater: Arc<AppUpdater>,
         section: SettingsSection,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -172,8 +190,29 @@ impl SettingsWindow {
                 .placeholder("Optional extra Extension ID (blank = default Dart extension)")
         });
 
+        let last_updater_rev = updater.revision();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(180)).await;
+                let ok = this.update(cx, |win, cx| {
+                    let rev = win.updater.revision();
+                    if rev != win.last_updater_rev {
+                        win.last_updater_rev = rev;
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             manager,
+            rt,
+            updater,
+            last_updater_rev,
             section,
             dir_input,
             concurrent_input,
@@ -191,6 +230,8 @@ impl SettingsWindow {
             dual_stack: s.enable_dual_stack,
             auto_verify: s.auto_verify_checksum,
             auto_start: is_auto_start_enabled(),
+            auto_check_updates: s.auto_check_updates,
+            update_channel: s.update_channel,
             ua_mode: s.user_agent_mode,
             dark_mode: s.dark_mode,
             native_host_ok: is_native_host_registered(),
@@ -213,6 +254,8 @@ impl SettingsWindow {
         self.overwrite = s.overwrite_existing;
         self.dual_stack = s.enable_dual_stack;
         self.auto_verify = s.auto_verify_checksum;
+        self.auto_check_updates = s.auto_check_updates;
+        self.update_channel = s.update_channel;
         self.ua_mode = s.user_agent_mode;
         self.dark_mode = s.dark_mode;
 
@@ -320,6 +363,8 @@ impl SettingsWindow {
             max_retries_per_worker,
             overwrite_existing: self.overwrite,
             auto_verify_checksum: self.auto_verify,
+            auto_check_updates: self.auto_check_updates,
+            update_channel: self.update_channel,
         };
 
         match self.manager.update_settings(new_settings) {
@@ -360,6 +405,7 @@ impl Render for SettingsWindow {
             SettingsSection::Engine,
             SettingsSection::Network,
             SettingsSection::System,
+            SettingsSection::Updates,
         ];
 
         let nav_items: Vec<AnyElement> = sections
@@ -1074,6 +1120,328 @@ impl SettingsWindow {
                         ),
                 )
                 .into_any_element(),
+
+            SettingsSection::Updates => {
+                let install_dir = current_install_dir().ok();
+                let current_ver = current_build_summary(install_dir.as_deref());
+                let writable = install_dir
+                    .as_deref()
+                    .map(is_install_dir_writable)
+                    .unwrap_or(false);
+                let install_path_label = install_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "Unknown".to_string());
+
+                let status = self.updater.status();
+                let is_busy = matches!(
+                    status,
+                    UiUpdateStatus::Checking
+                        | UiUpdateStatus::Downloading { .. }
+                        | UiUpdateStatus::ReadyToRestart { .. }
+                );
+                let channel = self.update_channel;
+
+                let status_card: AnyElement = match status {
+                    UiUpdateStatus::Idle => v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Ready to check for updates"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Click \"Check Now\" to query GitHub Releases for the selected channel."),
+                        )
+                        .into_any_element(),
+                    UiUpdateStatus::Checking => v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Checking {} channel...", channel.label())),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("Contacting GitHub Releases..."),
+                        )
+                        .into_any_element(),
+                    UiUpdateStatus::UpToDate { current, channel } => v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(status_badge("Up to date", true))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("Dart {current} ({})", channel.label())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("You are running the latest build on this channel."),
+                        )
+                        .into_any_element(),
+                    UiUpdateStatus::Available(info) => {
+                        let info_for_install = info.clone();
+                        let notes = if info.release_notes.is_empty() {
+                            "New build available on GitHub Releases.".to_string()
+                        } else {
+                            info.release_notes
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .to_string()
+                        };
+                        let html_url = info.html_url.clone();
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(status_badge("Update Available", true))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(format!("Dart {}", info.version)),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("set-upd-notes")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(btn_icon(ICON_EXTERNAL_LINK))
+                                            .label("Release Notes")
+                                            .on_click(move |_, _, _| {
+                                                let _ = open::that_detached(&html_url);
+                                            }),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(muted).truncate().child(notes))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("set-upd-install")
+                                            .primary()
+                                            .small()
+                                            .icon(btn_icon(ICON_DOWNLOAD))
+                                            .label("Download & Restart")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.updater.download_and_install(
+                                                    &this.rt,
+                                                    info_for_install.clone(),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    UiUpdateStatus::Downloading {
+                        info,
+                        downloaded,
+                        total,
+                        stage,
+                    } => {
+                        let progress_str = match total {
+                            Some(t) if t > 0 => format!(
+                                "{} — {} / {} ({:.0}%)",
+                                stage.label(),
+                                format_bytes(downloaded),
+                                format_bytes(t),
+                                (downloaded as f64 / t as f64) * 100.0
+                            ),
+                            _ => format!("{} — {}", stage.label(), format_bytes(downloaded)),
+                        };
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("Updating to Dart {}...", info.version)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family("Consolas")
+                                    .text_color(muted)
+                                    .child(progress_str),
+                            )
+                            .into_any_element()
+                    }
+                    UiUpdateStatus::ReadyToRestart { version } => v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Restarting into Dart {version}...")),
+                        )
+                        .into_any_element(),
+                    UiUpdateStatus::Error(err) => v_flex()
+                        .gap_1()
+                        .child(status_badge("Update Error", false))
+                        .child(div().text_xs().text_color(muted).child(err))
+                        .into_any_element(),
+                };
+
+                v_flex()
+                    .gap_3()
+                    .child(section_heading("Updates", muted))
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(format!("Installed Version: {current_ver}")),
+                                    )
+                                    .child(status_badge(
+                                        if writable {
+                                            "Self-Update Ready"
+                                        } else {
+                                            "Read-Only Folder"
+                                        },
+                                        writable,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(format!("Install: {install_path_label}")),
+                            ),
+                    )
+                    .child(setting_switch_row(
+                        "sw-auto-update",
+                        "Automatically check for updates on startup",
+                        "Checks GitHub Releases in the background and shows a banner when a new build is ready",
+                        self.auto_check_updates,
+                        card_bg,
+                        border_col,
+                        muted,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.auto_check_updates = *checked;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Update Channel"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .children([UpdateChannel::Stable, UpdateChannel::Dev].into_iter().map(|ch| {
+                                        let active = self.update_channel == ch;
+                                        Button::new(SharedString::from(format!("upd-ch-{:?}", ch)))
+                                            .with_variant(if active {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .small()
+                                            .label(ch.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_channel = ch;
+                                                cx.notify();
+                                            }))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(match self.update_channel {
+                                        UpdateChannel::Stable => "Tracks tagged versioned releases (v*) with SHA-256 verification.",
+                                        UpdateChannel::Dev => "Tracks rolling dev-latest builds from every push to the dev branch.",
+                                    }),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Update Status"),
+                                    )
+                                    .child(
+                                        Button::new("set-upd-check")
+                                            .secondary()
+                                            .small()
+                                            .disabled(is_busy)
+                                            .icon(btn_icon(ICON_ROTATE_CW))
+                                            .label(if matches!(self.updater.status(), UiUpdateStatus::Checking) {
+                                                "Checking..."
+                                            } else {
+                                                "Check Now"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.updater.check_now(
+                                                    &this.rt,
+                                                    this.update_channel,
+                                                    false,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(status_card),
+                    )
+                    .into_any_element()
+            }
         }
     }
 }

@@ -38,9 +38,12 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release binaries
+        env:
+          DART_BUILD_CHANNEL: dev
+          DART_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --workspace --release
 
-      - name: Package dev build and manifest
+      - name: Package dev build, installer, and manifest
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')
         shell: pwsh
         run: |
@@ -58,24 +61,41 @@ jobs:
           $zipPath = "dist\dart-dev-win64.zip"
           Compress-Archive -Path "dist\dart\*" -DestinationPath $zipPath -Force
 
-          $sha256 = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $commitSha = $env:GITHUB_SHA
           $shortSha = $commitSha.Substring(0, [Math]::Min(7, $commitSha.Length))
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc `
+            "/DMyAppVersion=0.1.0-dev+$shortSha" `
+            "/DMySourceDir=$(Resolve-Path dist\dart)" `
+            "/DMyOutputDir=$(Resolve-Path dist)" `
+            "/DMyOutputBaseFilename=dart-setup-dev-win64" `
+            "installer\dart.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+          $sha256 = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installerSha256 = (Get-FileHash "dist\dart-setup-dev-win64.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
           $commitSubject = (git log -1 --pretty=%s $commitSha).Trim()
           $builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $repo = $env:GITHUB_REPOSITORY
           $downloadUrl = "https://github.com/$repo/releases/download/dev-latest/dart-dev-win64.zip"
 
           $manifest = [ordered]@{
-            channel        = "dev"
-            tag            = "dev-latest"
-            commit         = $commitSha
-            short_commit   = $shortSha
-            commit_message = $commitSubject
-            built_at       = $builtAt
-            asset          = "dart-dev-win64.zip"
-            sha256         = $sha256
-            download_url   = $downloadUrl
+            channel          = "dev"
+            tag              = "dev-latest"
+            commit           = $commitSha
+            short_commit     = $shortSha
+            commit_message   = $commitSubject
+            built_at         = $builtAt
+            asset            = "dart-dev-win64.zip"
+            sha256           = $sha256
+            download_url     = $downloadUrl
+            installer_asset  = "dart-setup-dev-win64.exe"
+            installer_sha256 = $installerSha256
           }
 
           $manifest | ConvertTo-Json -Depth 3 | Set-Content -Path "dist\manifest.json" -Encoding UTF8
@@ -88,6 +108,7 @@ jobs:
           name: dart-dev-win64
           path: |
             dist/dart-dev-win64.zip
+            dist/dart-setup-dev-win64.exe
             dist/manifest.json
           retention-days: 7
 
@@ -133,9 +154,9 @@ jobs:
           if ($releaseExists) {
             gh release edit dev-latest --prerelease --title $title --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
-            gh release upload dev-latest "dist\dart-dev-win64.zip" "dist\manifest.json" --clobber
+            gh release upload dev-latest "dist\dart-setup-dev-win64.exe" "dist\dart-dev-win64.zip" "dist\manifest.json" --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
           } else {
-            gh release create dev-latest "dist\dart-dev-win64.zip" "dist\manifest.json" --prerelease --title $title --notes-file $notesFile
+            gh release create dev-latest "dist\dart-setup-dev-win64.exe" "dist\dart-dev-win64.zip" "dist\manifest.json" --prerelease --title $title --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }

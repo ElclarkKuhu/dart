@@ -26,6 +26,7 @@ quick-xml.workspace = true
 dirs.workspace = true
 percent-encoding.workspace = true
 parking_lot.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
@@ -33,6 +34,7 @@ windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Threading",
 ] }
 
 [dev-dependencies]

@@ -14,12 +14,23 @@ Dart is a high-speed native Windows download manager built in **Rust** with a GP
 - **HLS (`.m3u8` + AES-128) & DASH (`.mpd`) Streams**: The browser extension captures media streams along with exact `Cookie`/`Referer`/`User-Agent` headers, and Dart downloads segments concurrently and remuxes via `ffmpeg` (when installed).
 - **Resilient Transfers & Verification**: Supports MD5/SHA-256 checksum verification, global and per-download token-bucket speed limits, and refreshing expired download URLs while preserving already downloaded byte ranges.
 
-## Download & Dev Builds
+## Download, Installer & Self-Updater
 
-Pre-built Windows x64 binaries (`dart.exe`, `dart-cli.exe`, `dart-native-host.exe`, plus the `extension/` folder) are published automatically on [GitHub Releases](https://github.com/ElclarkKuhu/dart/releases):
+Pre-built Windows x64 installers (`dart-setup-*-win64.exe`) and portable archives (`dart-*-win64.zip` containing `dart.exe`, `dart-cli.exe`, `dart-native-host.exe`, and `extension/`) are published automatically on [GitHub Releases](https://github.com/ElclarkKuhu/dart/releases):
 
+- **Windows Installer (`dart-setup-*-win64.exe`)**: Per-user Inno Setup installer (`%LOCALAPPDATA%\Programs\Dart`, no UAC prompt required) with Start Menu/Desktop shortcuts, optional `dart-cli` user PATH integration, optional Windows startup, automatic Chromium Native Messaging host registration, and a clean Apps & Features uninstaller.
+- **Built-In Self-Updater**: Dart checks GitHub Releases automatically on startup (configurable under **Settings -> Updates**) and supports switching between **Stable (`v*`)** and **Dev (`dev-latest`)** channels. Updates are SHA-256 verified, staged safely, swapped cleanly in place, and relaunched without losing your queue or settings.
+- **CLI Self-Updater**: Run `dart-cli update` (or `dart-cli update --channel dev --relaunch` / `dart-cli update --check`) from any terminal.
 - **Rolling `dev` pre-release (`dev-latest`)**: Built and tested on Windows (`windows-latest`) on every push to `dev`.
 - **Versioned releases (`v*`)**: Tagged builds with `SHA256SUMS.txt`.
+
+### Building the Installer Locally
+
+Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`):
+
+```powershell
+.\scripts\build-installer.ps1
+```
 
 ### Automatic Dev Updates (Windows PowerShell)
 

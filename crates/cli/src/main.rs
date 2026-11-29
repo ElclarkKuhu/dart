@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use dart_engine::{
-    DownloadManager, DownloadRequest, DownloadStatus, default_data_dir,
+    DownloadManager, DownloadRequest, DownloadStatus, UpdateChannel, default_data_dir,
 };
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -16,6 +16,21 @@ use tokio::net::{TcpListener, TcpStream};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliUpdateChannel {
+    Stable,
+    Dev,
+}
+
+impl From<CliUpdateChannel> for UpdateChannel {
+    fn from(value: CliUpdateChannel) -> Self {
+        match value {
+            CliUpdateChannel::Stable => UpdateChannel::Stable,
+            CliUpdateChannel::Dev => UpdateChannel::Dev,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -51,10 +66,30 @@ enum Commands {
         #[arg(long)]
         host_exe: Option<PathBuf>,
     },
+    /// Check for and install Dart updates from GitHub Releases
+    Update {
+        /// Update channel (defaults to stable, or dev on dev builds)
+        #[arg(long, value_enum)]
+        channel: Option<CliUpdateChannel>,
+        /// Check only without downloading or installing
+        #[arg(long)]
+        check: bool,
+        /// Target install directory (defaults to the directory containing dart-cli.exe)
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Launch dart.exe automatically after applying the update
+        #[arg(long)]
+        relaunch: bool,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(parsed) = dart_engine::updater::parse_apply_update_args(&raw_args) {
+        return parsed.and_then(|a| dart_engine::updater::apply_staged_update(&a));
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -81,6 +116,12 @@ async fn main() -> Result<()> {
             extension_id,
             host_exe,
         } => cmd_install_host(extension_id, host_exe),
+        Commands::Update {
+            channel,
+            check,
+            install_dir,
+            relaunch,
+        } => cmd_update(channel.map(Into::into), check, install_dir, relaunch).await,
     }
 }
 
@@ -466,6 +507,92 @@ fn register_windows_hkcu(manifest_path: &Path) -> Result<()> {
             bail!("Failed setting registry value for {}: {:?}", subkey, set_err);
         }
     }
+    Ok(())
+}
+
+async fn cmd_update(
+    channel_override: Option<UpdateChannel>,
+    check_only: bool,
+    install_dir: Option<PathBuf>,
+    relaunch: bool,
+) -> Result<()> {
+    use dart_engine::updater::{
+        UpdateCheckResult, check_for_updates, current_build_summary, current_install_dir,
+        download_and_stage_update, is_dev_build, launch_update_helper,
+    };
+    use std::io::Write;
+
+    let target_dir = match install_dir {
+        Some(d) => d,
+        None => current_install_dir()?,
+    };
+    let channel = channel_override.unwrap_or(if is_dev_build() {
+        UpdateChannel::Dev
+    } else {
+        UpdateChannel::Stable
+    });
+
+    println!(
+        "Current build: {} (checking {} channel...)",
+        current_build_summary(Some(&target_dir)),
+        channel.label()
+    );
+
+    let info = match check_for_updates(channel, None, Some(&target_dir)).await? {
+        UpdateCheckResult::UpToDate { current, channel } => {
+            println!("Dart {current} is already up to date ({}).", channel.label());
+            return Ok(());
+        }
+        UpdateCheckResult::UpdateAvailable(info) => info,
+    };
+
+    println!("Update available: Dart {} ({})", info.version, info.asset_name);
+    if !info.release_notes.is_empty() {
+        if let Some(first_line) = info.release_notes.lines().find(|l| !l.trim().is_empty()) {
+            println!("Notes: {}", first_line.trim());
+        }
+    }
+
+    if check_only {
+        println!("Download URL: {}", info.download_url);
+        return Ok(());
+    }
+
+    let staged = download_and_stage_update(&info, |p| {
+        if let Some(total) = p.total_bytes.filter(|&t| t > 0) {
+            let pct = (p.downloaded_bytes as f64 / total as f64) * 100.0;
+            print!(
+                "\r{} — {} / {} ({:.1}%)    ",
+                p.stage.label(),
+                fmt_bytes(p.downloaded_bytes),
+                fmt_bytes(total),
+                pct
+            );
+        } else {
+            print!(
+                "\r{} — {}    ",
+                p.stage.label(),
+                fmt_bytes(p.downloaded_bytes)
+            );
+        }
+        let _ = std::io::stdout().flush();
+    })
+    .await?;
+    println!();
+
+    let relaunch_exe = relaunch.then(|| target_dir.join("dart.exe"));
+    launch_update_helper(
+        &staged,
+        &target_dir,
+        std::process::id(),
+        relaunch_exe.as_deref(),
+    )?;
+
+    println!(
+        "Update staged! Applying Dart {} to {}...",
+        info.version,
+        target_dir.display()
+    );
     Ok(())
 }
 

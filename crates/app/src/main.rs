@@ -3,14 +3,29 @@
 mod ipc;
 mod platform;
 mod ui;
+mod updater_state;
 
 use dart_engine::DownloadManager;
 use gpui_kit::*;
 use std::sync::Arc;
 use ui::main_window::MainWindow;
 use ui::theme::apply_native_theme;
+use updater_state::AppUpdater;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(parsed) = dart_engine::updater::parse_apply_update_args(&args) {
+        match parsed.and_then(|a| dart_engine::updater::apply_staged_update(&a)) {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("Dart self-update failed: {err:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    std::thread::spawn(dart_engine::updater::cleanup_old_update_temps);
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -32,6 +47,7 @@ fn main() {
     let rt_handle = rt.handle().clone();
     let manager = DownloadManager::new(rt_handle.clone());
     let ipc_bridge = ipc::IpcBridge::new();
+    let updater = AppUpdater::new();
 
     {
         let data_dir = manager.data_dir().clone();
@@ -70,12 +86,13 @@ fn main() {
         let mgr = Arc::clone(&manager);
         let handle = rt_handle.clone();
         let bridge = Arc::clone(&ipc_bridge);
+        let upd = Arc::clone(&updater);
 
         gpui_kit::open_window(opts, cx, move |window, cx| {
             window.defer(cx, |window, _| {
                 platform::bring_window_to_front_once(window);
             });
-            cx.new(|cx| MainWindow::new(mgr, handle, bridge, window, cx))
+            cx.new(|cx| MainWindow::new(mgr, handle, bridge, upd, window, cx))
         })
         .expect("Failed to open Dart main window");
     });

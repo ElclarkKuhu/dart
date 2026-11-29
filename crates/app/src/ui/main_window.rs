@@ -17,6 +17,7 @@ use crate::ui::icons::{
 use crate::ui::progress_dialog::open_progress_dialog;
 use crate::ui::settings_window::{SettingsSection, open_settings_window};
 use crate::ui::theme::hex;
+use crate::updater_state::{AppUpdater, UiUpdateStatus};
 use dart_engine::{
     ChecksumStatus, DownloadId, DownloadKind, DownloadManager, DownloadRequest, DownloadSnapshot,
     DownloadStatus, WorkerState, free_disk_space_bytes,
@@ -135,6 +136,8 @@ pub struct MainWindow {
     manager: Arc<DownloadManager>,
     rt: tokio::runtime::Handle,
     ipc_bridge: Arc<IpcBridge>,
+    updater: Arc<AppUpdater>,
+    last_updater_rev: u64,
     tray: Option<TrayController>,
     taskbar: TaskbarProgress,
 
@@ -172,10 +175,21 @@ impl MainWindow {
         manager: Arc<DownloadManager>,
         rt: tokio::runtime::Handle,
         ipc_bridge: Arc<IpcBridge>,
+        updater: Arc<AppUpdater>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = manager.settings();
+        if settings.auto_check_updates {
+            let upd = Arc::clone(&updater);
+            let rt_bg = rt.clone();
+            let ch = settings.update_channel;
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                upd.check_now(&rt_bg, ch, true);
+            });
+        }
+        let last_updater_rev = updater.revision();
         let snapshots = manager.list_snapshots();
         let selected_id = snapshots.first().map(|s| s.id);
         let tray = TrayController::new().ok();
@@ -231,6 +245,8 @@ impl MainWindow {
             manager,
             rt,
             ipc_bridge,
+            updater,
+            last_updater_rev,
             tray,
             taskbar,
             snapshots,
@@ -271,7 +287,18 @@ impl MainWindow {
 
     /// Returns true if anything changed visually and `cx.notify()` is needed.
     fn poll_background(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.updater.take_quit_requested() {
+            self.manager.pause_all();
+            cx.quit();
+            return false;
+        }
+
         let mut dirty = false;
+        let rev = self.updater.revision();
+        if rev != self.last_updater_rev {
+            self.last_updater_rev = rev;
+            dirty = true;
+        }
 
         let new_snapshots = self.manager.list_snapshots();
         let prev_active = self.snapshots.iter().any(|s| s.status.is_active());
@@ -623,12 +650,14 @@ impl Render for MainWindow {
             global_cap,
             cx,
         );
+        let update_banner = self.render_update_banner(primary, border_col, muted, cx);
 
         v_flex()
             .size_full()
             .bg(bg)
             .text_color(fg)
             .child(command_bar)
+            .when_some(update_banner, |root, banner| root.child(banner))
             .child(
                 h_flex()
                     .flex_1()
@@ -864,8 +893,10 @@ impl MainWindow {
                             .label("Settings")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mgr = Arc::clone(&this.manager);
+                                let rt = this.rt.clone();
+                                let upd = Arc::clone(&this.updater);
                                 cx.defer(move |cx| {
-                                    open_settings_window(mgr, SettingsSection::General, cx);
+                                    open_settings_window(mgr, rt, upd, SettingsSection::General, cx);
                                 });
                             })),
                     ),
@@ -1971,8 +2002,10 @@ impl MainWindow {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mgr = Arc::clone(&this.manager);
+                                let rt = this.rt.clone();
+                                let upd = Arc::clone(&this.updater);
                                 cx.defer(move |cx| {
-                                    open_settings_window(mgr, SettingsSection::Engine, cx);
+                                    open_settings_window(mgr, rt, upd, SettingsSection::Engine, cx);
                                 });
                             }))
                             .child(limit_str),
@@ -1984,6 +2017,183 @@ impl MainWindow {
                     ),
             )
             .into_any_element()
+    }
+
+    fn render_update_banner(
+        &self,
+        primary: Hsla,
+        border_col: Hsla,
+        muted: Hsla,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let status = self.updater.status();
+        match status {
+            UiUpdateStatus::Available(info) => {
+                if self.updater.is_banner_dismissed(&info) {
+                    return None;
+                }
+                let info_install = info.clone();
+                let html_url = info.html_url.clone();
+                let summary = info
+                    .release_notes
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| format!(" — {}", l.trim()))
+                    .unwrap_or_default();
+
+                Some(
+                    h_flex()
+                        .h(px(34.0))
+                        .px_3()
+                        .bg(primary.opacity(0.12))
+                        .border_b_1()
+                        .border_color(border_col)
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_2()
+                                .child(ui_icon(ICON_DOWNLOAD, 14.0, primary))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .truncate()
+                                        .child(format!(
+                                            "Update available: Dart {}{summary}",
+                                            info.version
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Button::new("upd-banner-install")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Update & Restart")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.updater.download_and_install(
+                                                &this.rt,
+                                                info_install.clone(),
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("upd-banner-notes")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(btn_icon(ICON_EXTERNAL_LINK))
+                                        .label("Notes")
+                                        .on_click(move |_, _, _| {
+                                            let _ = open::that_detached(&html_url);
+                                        }),
+                                )
+                                .child(
+                                    Button::new("upd-banner-dismiss")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(btn_icon(ICON_CLOSE))
+                                        .tooltip("Dismiss for now")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.updater.dismiss_banner();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UiUpdateStatus::Downloading {
+                info,
+                downloaded,
+                total,
+                stage,
+            } => {
+                let pct = total
+                    .filter(|&t| t > 0)
+                    .map(|t| (downloaded as f32 / t as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.0);
+                let detail = match total {
+                    Some(t) if t > 0 => format!(
+                        "{} Dart {} — {} / {} ({:.0}%)",
+                        stage.label(),
+                        info.version,
+                        format_bytes(downloaded),
+                        format_bytes(t),
+                        pct * 100.0
+                    ),
+                    _ => format!(
+                        "{} Dart {} — {}",
+                        stage.label(),
+                        info.version,
+                        format_bytes(downloaded)
+                    ),
+                };
+
+                Some(
+                    h_flex()
+                        .h(px(34.0))
+                        .px_3()
+                        .bg(primary.opacity(0.12))
+                        .border_b_1()
+                        .border_color(border_col)
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(ui_icon(ICON_ROTATE_CW, 14.0, primary))
+                                .child(div().text_xs().font_family("Consolas").child(detail)),
+                        )
+                        .child(
+                            div()
+                                .w(px(140.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(muted.opacity(0.25))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(pct))
+                                        .rounded_full()
+                                        .bg(primary),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UiUpdateStatus::ReadyToRestart { version } => Some(
+                h_flex()
+                    .h(px(34.0))
+                    .px_3()
+                    .bg(primary.opacity(0.15))
+                    .border_b_1()
+                    .border_color(border_col)
+                    .items_center()
+                    .gap_2()
+                    .child(ui_icon(ICON_CHECK, 14.0, primary))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Update staged — restarting into Dart {version}...")),
+                    )
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
     }
 }
 

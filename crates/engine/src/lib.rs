@@ -10,6 +10,7 @@ pub mod storage;
 pub mod store;
 pub mod stream;
 pub mod types;
+pub mod updater;
 
 pub use manager::DownloadManager;
 pub use native_host::{DEFAULT_EXTENSION_ID, NATIVE_HOST_NAME};

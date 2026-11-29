@@ -306,6 +306,29 @@ impl UserAgentMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Dev,
+}
+
+impl UpdateChannel {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Dev => "Dev (Rolling)",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Dev => "dev",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSettings {
     pub default_save_dir: PathBuf,
@@ -333,6 +356,10 @@ pub struct EngineSettings {
     pub overwrite_existing: bool,
     #[serde(default = "default_true")]
     pub auto_verify_checksum: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -365,7 +392,17 @@ impl Default for EngineSettings {
             max_retries_per_worker: 5,
             overwrite_existing: false,
             auto_verify_checksum: true,
+            auto_check_updates: true,
+            update_channel: default_update_channel(),
         }
+    }
+}
+
+fn default_update_channel() -> UpdateChannel {
+    if option_env!("DART_BUILD_CHANNEL") == Some("dev") {
+        UpdateChannel::Dev
+    } else {
+        UpdateChannel::Stable
     }
 }
 

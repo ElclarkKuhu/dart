@@ -43,6 +43,7 @@ quick-xml = "0.37"
 dirs = "6"
 percent-encoding = "2"
 parking_lot = "0.12"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 windows = "0.58"
 
 [profile.dev.package."*"]

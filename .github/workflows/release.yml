@@ -27,13 +27,17 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release binaries
+        env:
+          DART_BUILD_CHANNEL: stable
+          DART_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --workspace --release
 
-      - name: Package release zip and checksums
+      - name: Package release zip, installer, and checksums
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
+          $cleanVer = $tag.TrimStart('v', 'V')
           if (Test-Path dist) { Remove-Item dist -Recurse -Force }
           New-Item -ItemType Directory -Path dist\dart -Force | Out-Null
 
@@ -48,8 +52,29 @@ jobs:
           $zipPath = "dist\$zipName"
           Compress-Archive -Path "dist\dart\*" -DestinationPath $zipPath -Force
 
-          $sha256 = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$sha256  $zipName" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+          $installerBase = "dart-setup-$tag-win64"
+          $installerName = "$installerBase.exe"
+          $installerPath = "dist\$installerName"
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc `
+            "/DMyAppVersion=$cleanVer" `
+            "/DMySourceDir=$(Resolve-Path dist\dart)" `
+            "/DMyOutputDir=$(Resolve-Path dist)" `
+            "/DMyOutputBaseFilename=$installerBase" `
+            "installer\dart.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+          $zipSha256 = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeSha256 = (Get-FileHash $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$zipSha256  $zipName"
+            "$exeSha256  $installerName"
+          ) | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
 
       - name: Create GitHub Release
         shell: pwsh
@@ -59,5 +84,6 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
           $zipPath = "dist\dart-$tag-win64.zip"
-          gh release create $tag $zipPath "dist\SHA256SUMS.txt" --title "Dart $tag" --generate-notes
+          $installerPath = "dist\dart-setup-$tag-win64.exe"
+          gh release create $tag $installerPath $zipPath "dist\SHA256SUMS.txt" --title "Dart $tag" --generate-notes
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
