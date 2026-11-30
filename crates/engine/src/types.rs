@@ -103,7 +103,7 @@ pub struct DownloadRequest {
 }
 
 fn default_max_connections() -> u8 {
-    16
+    8
 }
 
 fn default_true() -> bool {
@@ -117,7 +117,7 @@ impl DownloadRequest {
             headers: HashMap::new(),
             filename: None,
             save_dir,
-            max_connections: 16,
+            max_connections: 8,
             speed_limit_bps: None,
             expected_checksum: None,
             auto_start: true,
@@ -378,7 +378,7 @@ impl Default for EngineSettings {
         Self {
             default_save_dir: downloads_dir,
             max_concurrent_downloads: 3,
-            default_max_connections: 16,
+            default_max_connections: 8,
             global_speed_limit_bps: None,
             auto_open_progress_dialog: true,
             minimize_to_tray: true,

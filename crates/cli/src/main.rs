@@ -40,7 +40,7 @@ enum Commands {
         url: String,
         #[arg(short, long)]
         out: Option<PathBuf>,
-        #[arg(short = 'n', long, default_value_t = 16)]
+        #[arg(short = 'n', long, default_value_t = 8)]
         connections: u8,
         #[arg(short, long)]
         limit_kbps: Option<u64>,
@@ -55,7 +55,7 @@ enum Commands {
         size_mb: usize,
         #[arg(long, default_value_t = 4.0)]
         per_conn_mbps: f64,
-        #[arg(short = 'n', long, default_value_t = 16)]
+        #[arg(short = 'n', long, default_value_t = 8)]
         connections: u8,
     },
     /// Register Chrome/Edge/Brave/Chromium Native Messaging host for Dart extension
