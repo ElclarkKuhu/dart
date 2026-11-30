@@ -74,10 +74,17 @@ cargo build --workspace --release
 
 ## Browser Extension Setup (Chrome / Edge / Brave)
 
-1. Obtain the release binaries (either from a GitHub Release zip or `cargo build --workspace --release`).
-2. Launch `dart.exe` once so it automatically registers the Chromium Native Messaging host for its executable location.
-3. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `extension\` folder.
-4. Click the Dart extension icon in your browser toolbar to verify it shows **Connected**. (If you load a custom unpacked ID, register it via **Dart -> Settings -> System & Browser** or `dart-cli.exe install-host --extension-id <ID>`.)
+### Using the Windows Installer (Recommended)
+
+1. Download and run `dart-setup-*-win64.exe` from [GitHub Releases](https://github.com/ElclarkKuhu/dart/releases). The installer automatically registers the Chromium Native Messaging host (`com.dart.host`) and installs the extension files to `%LOCALAPPDATA%\Programs\Dart\extension`.
+2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, click **Load unpacked**, and select `%LOCALAPPDATA%\Programs\Dart\extension`.
+3. Click the Dart extension icon in your browser toolbar to verify it shows **Connected**. (If your browser assigns a custom unpacked extension ID, register it via **Dart -> Settings -> System & Browser** or `dart-cli install-host --extension-id <ID>`.)
+
+### Using the Portable Zip or Source Build
+
+1. Extract `dart-*-win64.zip` (or build with `cargo build --workspace --release`) and launch `dart.exe` once so it automatically registers the Chromium Native Messaging host for its executable location.
+2. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `extension\` folder.
+3. Click the Dart extension icon in your browser toolbar to verify it shows **Connected**.
 
 ## License
 
