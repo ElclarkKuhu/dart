@@ -391,10 +391,12 @@ struct FlushRegistry {
 }
 
 impl FlushRegistry {
-    fn register(&self, info_hash: String, target: Weak<dyn FlushableStorage>) {
+    fn register<T: FlushableStorage + 'static>(&self, info_hash: String, target: &Arc<T>) {
+        let weak: Weak<T> = Arc::downgrade(target);
+        let weak: Weak<dyn FlushableStorage> = weak;
         let mut map = self.entries.lock();
         map.retain(|_, w| w.strong_count() > 0);
-        map.insert(info_hash.to_ascii_lowercase(), target);
+        map.insert(info_hash.to_ascii_lowercase(), weak);
     }
 
     fn flush_torrent(&self, info_hash: &str) {
@@ -1189,8 +1191,7 @@ impl<S: TorrentStorage + 'static> TorrentStorage for DartSparseStorage<S> {
         let hash = shared.info_hash.as_string();
         *self.info_hash.lock() = Some(hash.clone());
         if let Some(ref reg) = self.flush_registry {
-            let weak: Weak<dyn FlushableStorage> = Arc::downgrade(&self.core);
-            reg.register(hash, weak);
+            reg.register(hash, &self.core);
         }
         Ok(())
     }
@@ -1243,8 +1244,7 @@ impl<S: TorrentStorage + 'static> TorrentStorage for DartSparseStorage<S> {
         let hash_opt = self.info_hash.lock().clone();
         if let Some(ref hash) = hash_opt {
             if let Some(ref reg) = self.flush_registry {
-                let weak: Weak<dyn FlushableStorage> = Arc::downgrade(&next_core);
-                reg.register(hash.clone(), weak);
+                reg.register(hash.clone(), &next_core);
             }
         }
         Ok(Box::new(DartSparseStorage {
@@ -3029,8 +3029,7 @@ mod tests {
     ) -> DartSparseStorage<MemStorage> {
         let core = Arc::new(BufferedCore::with_max_extent(mem, budget, max_extent));
         if let (Some(reg), Some(h)) = (&registry, hash) {
-            let weak: Weak<dyn FlushableStorage> = Arc::downgrade(&core);
-            reg.register(h.to_string(), weak);
+            reg.register(h.to_string(), &core);
         }
         DartSparseStorage {
             core,
