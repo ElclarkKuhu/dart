@@ -29,10 +29,7 @@ pub fn save_settings(data_dir: &Path, settings: &EngineSettings) -> Result<()> {
     let path = data_dir.join("settings.json");
     let tmp = data_dir.join("settings.json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(settings)?)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
-    std::fs::rename(tmp, path)?;
+    crate::storage::atomic_replace(&tmp, &path)?;
     Ok(())
 }
 
@@ -62,9 +59,6 @@ pub fn save_state(data_dir: &Path, downloads: &[DownloadSnapshot]) -> Result<()>
         downloads: downloads.to_vec(),
     };
     std::fs::write(&tmp, serde_json::to_vec_pretty(&payload)?)?;
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
-    std::fs::rename(tmp, path)?;
+    crate::storage::atomic_replace(&tmp, &path)?;
     Ok(())
 }

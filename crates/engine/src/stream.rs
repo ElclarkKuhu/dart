@@ -1,8 +1,10 @@
-use crate::http::{build_header_map, build_worker_client, get_http_config, sanitize_filename};
+use crate::http::{
+    build_header_map, build_pool_client, build_worker_client, get_http_config, sanitize_filename,
+};
 use crate::limiter::{TokenBucket, acquire_both};
 use crate::scheduler::ActiveControl;
 use crate::server_info::collect_server_info;
-use crate::storage::resolve_unique_path;
+use crate::storage::{atomic_replace, resolve_unique_path};
 use crate::types::{
     DownloadId, DownloadKind, DownloadSnapshot, DownloadStatus, ServerInfo, StreamProbe,
     StreamVariant,
@@ -10,17 +12,17 @@ use crate::types::{
 use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
 use tracing::{info, warn};
 use url::Url;
 
@@ -152,6 +154,47 @@ async fn fetch_text(client: &Client, url: &str, headers: &HashMap<String, String
     Ok(text)
 }
 
+fn parse_hls_master_variants(text: &str, base_url: &Url) -> Vec<StreamVariant> {
+    let mut variants = Vec::new();
+    let lines: Vec<&str> = text.lines().map(|l| l.trim()).collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if let Some(attr_str) = lines[i].strip_prefix("#EXT-X-STREAM-INF:") {
+            let attrs = parse_attr_map(attr_str);
+            let bandwidth = attrs.get("BANDWIDTH").and_then(|b| b.parse::<u64>().ok());
+            let resolution = attrs.get("RESOLUTION").cloned();
+            let codecs = attrs.get("CODECS").cloned();
+            // Next non-empty, non-comment line is variant URI
+            let mut j = i + 1;
+            while j < lines.len() && (lines[j].is_empty() || lines[j].starts_with('#')) {
+                j += 1;
+            }
+            if j < lines.len() {
+                if let Ok(v_url) = resolve_url(base_url, lines[j]) {
+                    let label = match (&resolution, bandwidth) {
+                        (Some(r), Some(bw)) => format!("{r} ({} kbps)", bw / 1000),
+                        (Some(r), None) => r.clone(),
+                        (None, Some(bw)) => format!("{} kbps", bw / 1000),
+                        _ => format!("Variant {}", variants.len() + 1),
+                    };
+                    variants.push(StreamVariant {
+                        id: v_url.clone(),
+                        label,
+                        bandwidth,
+                        resolution,
+                        codecs,
+                        url: v_url,
+                    });
+                }
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    variants.sort_by(|a, b| b.bandwidth.cmp(&a.bandwidth));
+    variants
+}
+
 pub async fn probe_stream(
     url: &str,
     headers: &HashMap<String, String>,
@@ -174,43 +217,7 @@ pub async fn probe_stream(
 
     match kind {
         DownloadKind::Hls => {
-            let mut variants = Vec::new();
-            let lines: Vec<&str> = text.lines().map(|l| l.trim()).collect();
-            let mut i = 0usize;
-            while i < lines.len() {
-                if let Some(attr_str) = lines[i].strip_prefix("#EXT-X-STREAM-INF:") {
-                    let attrs = parse_attr_map(attr_str);
-                    let bandwidth = attrs.get("BANDWIDTH").and_then(|b| b.parse::<u64>().ok());
-                    let resolution = attrs.get("RESOLUTION").cloned();
-                    let codecs = attrs.get("CODECS").cloned();
-                    // Next non-empty, non-comment line is variant URI
-                    let mut j = i + 1;
-                    while j < lines.len() && (lines[j].is_empty() || lines[j].starts_with('#')) {
-                        j += 1;
-                    }
-                    if j < lines.len() {
-                        if let Ok(v_url) = resolve_url(&base_url, lines[j]) {
-                            let label = match (&resolution, bandwidth) {
-                                (Some(r), Some(bw)) => format!("{r} ({} kbps)", bw / 1000),
-                                (Some(r), None) => r.clone(),
-                                (None, Some(bw)) => format!("{} kbps", bw / 1000),
-                                _ => format!("Variant {}", variants.len() + 1),
-                            };
-                            variants.push(StreamVariant {
-                                id: v_url.clone(),
-                                label,
-                                bandwidth,
-                                resolution,
-                                codecs,
-                                url: v_url,
-                            });
-                        }
-                    }
-                    i = j;
-                }
-                i += 1;
-            }
-            variants.sort_by(|a, b| b.bandwidth.cmp(&a.bandwidth));
+            let variants = parse_hls_master_variants(&text, &base_url);
             let is_live = variants.is_empty() && !text.contains("#EXT-X-ENDLIST");
             Ok(StreamProbe {
                 kind: DownloadKind::Hls,
@@ -700,7 +707,8 @@ pub async fn run_stream_download(
         snap.kind = kind;
     }
 
-    let client = build_worker_client(false)?;
+    let concurrency = max_connections.clamp(1, 16);
+    let client = build_pool_client(false, concurrency as usize)?;
     let filename = filename_override
         .filter(|s| !s.trim().is_empty())
         .map(|s| sanitize_filename(&s))
@@ -728,7 +736,7 @@ pub async fn run_stream_download(
                 &seg_dir,
                 &filename,
                 selected_variant,
-                max_connections.max(1).min(8),
+                concurrency,
                 global_limiter,
                 control,
                 snapshot,
@@ -744,7 +752,7 @@ pub async fn run_stream_download(
                 &seg_dir,
                 &filename,
                 selected_variant,
-                max_connections.max(1).min(8),
+                concurrency,
                 global_limiter,
                 control,
                 snapshot,
@@ -772,26 +780,36 @@ async fn download_hls(
     control: Arc<ActiveControl>,
     snapshot: Arc<RwLock<DownloadSnapshot>>,
 ) -> Result<PathBuf> {
-    let mut target_url = url.to_string();
-    let probe = probe_stream(url, headers, Some(DownloadKind::Hls)).await?;
-    if !probe.variants.is_empty() {
-        target_url = if let Some(sel) = selected_variant {
-            probe
-                .variants
+    // Fetch initial playlist once; only perform a second fetch if it is a master playlist.
+    let (initial_text, initial_server_info) =
+        fetch_text_with_server_info(client, url, headers).await?;
+    if initial_server_info.is_some() {
+        snapshot.write().server_info = initial_server_info;
+    }
+
+    let initial_base = Url::parse(url)?;
+    let variants = parse_hls_master_variants(&initial_text, &initial_base);
+
+    let (target_url, playlist_text) = if !variants.is_empty() {
+        let chosen = if let Some(sel) = selected_variant {
+            variants
                 .iter()
                 .find(|v| v.id == sel || v.url == sel)
                 .map(|v| v.url.clone())
-                .unwrap_or_else(|| probe.variants[0].url.clone())
+                .unwrap_or_else(|| variants[0].url.clone())
         } else {
-            probe.variants[0].url.clone()
+            variants[0].url.clone()
         };
-    }
+        let (media_text, media_server_info) =
+            fetch_text_with_server_info(client, &chosen, headers).await?;
+        if media_server_info.is_some() {
+            snapshot.write().server_info = media_server_info;
+        }
+        (chosen, media_text)
+    } else {
+        (url.to_string(), initial_text)
+    };
 
-    let (playlist_text, server_info) =
-        fetch_text_with_server_info(client, &target_url, headers).await?;
-    if server_info.is_some() {
-        snapshot.write().server_info = server_info;
-    }
     let base_url = Url::parse(&target_url)?;
     let (init_map_url, segments) = parse_hls_media_playlist(&playlist_text, &base_url)?;
     if segments.is_empty() {
@@ -975,12 +993,12 @@ async fn download_dash(
         snapshot.write().status = DownloadStatus::Muxing;
     }
 
-    // Merge fMP4 init + segments into single track files for ffmpeg
+    // Merge fMP4 init + segments into single track files for ffmpeg off the async runtime
     let v_track = seg_dir.join("video_track.mp4");
-    concat_dir_track(&v_dir, &v_track)?;
+    concat_dir_track(v_dir, v_track.clone()).await?;
     let final_path = if has_audio {
         let a_track = seg_dir.join("audio_track.m4a");
-        concat_dir_track(&a_dir, &a_track)?;
+        concat_dir_track(a_dir, a_track.clone()).await?;
         mux_dash_tracks(&v_track, Some(&a_track), save_dir, filename).await?
     } else {
         mux_dash_tracks(&v_track, None, save_dir, filename).await?
@@ -990,22 +1008,38 @@ async fn download_dash(
     Ok(final_path)
 }
 
-fn concat_dir_track(dir: &Path, out: &Path) -> Result<()> {
-    use std::io::Write;
-    let mut dst = std::fs::File::create(out)?;
-    let init = dir.join("init.bin");
-    if init.exists() {
-        dst.write_all(&std::fs::read(init)?)?;
-    }
-    let mut idx = 0usize;
-    loop {
-        let seg = dir.join(format!("seg_{idx:06}.bin"));
-        if !seg.exists() {
-            break;
+async fn concat_dir_track(dir: PathBuf, out: PathBuf) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let dst_file = std::fs::File::create(&out)?;
+        let mut dst = BufWriter::with_capacity(256 * 1024, dst_file);
+        let init = dir.join("init.bin");
+        if init.exists() {
+            let mut src = std::fs::File::open(init)?;
+            std::io::copy(&mut src, &mut dst)?;
         }
-        dst.write_all(&std::fs::read(seg)?)?;
-        idx += 1;
-    }
+        let mut idx = 0usize;
+        loop {
+            let seg = dir.join(format!("seg_{idx:06}.bin"));
+            if !seg.exists() {
+                break;
+            }
+            let mut src = std::fs::File::open(seg)?;
+            std::io::copy(&mut src, &mut dst)?;
+            idx += 1;
+        }
+        dst.flush()?;
+        Ok(())
+    })
+    .await?
+}
+
+fn save_stream_checkpoint(cp_path: &Path, done_indices: &[usize]) -> Result<()> {
+    let cp = StreamCheckpoint {
+        done_indices: done_indices.to_vec(),
+    };
+    let tmp = cp_path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&cp)?)?;
+    atomic_replace(&tmp, cp_path)?;
     Ok(())
 }
 
@@ -1023,7 +1057,7 @@ async fn download_segment_batch(
 ) -> Result<()> {
     let total = segments.len();
     let cp_path = seg_dir.join("stream.meta.json");
-    let mut cp: StreamCheckpoint = if cp_path.exists() {
+    let cp: StreamCheckpoint = if cp_path.exists() {
         std::fs::read(&cp_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -1032,117 +1066,218 @@ async fn download_segment_batch(
         StreamCheckpoint::default()
     };
 
-    // Pre-fetch AES-128 keys
-    let mut key_cache: HashMap<String, [u8; 16]> = HashMap::new();
+    let base_headers = Arc::new(build_header_map(headers));
+
+    // Pre-fetch unique AES-128 keys concurrently
+    let mut unique_keys = Vec::new();
+    let mut seen_keys = HashSet::new();
     for seg in segments {
         if let Some(k_url) = &seg.key_uri {
-            if !key_cache.contains_key(k_url) {
-                let bytes = client
-                    .get(k_url)
-                    .headers(build_header_map(headers))
-                    .send()
-                    .await?
-                    .bytes()
-                    .await?;
-                if bytes.len() == 16 {
-                    let mut arr = [0u8; 16];
-                    arr.copy_from_slice(&bytes);
-                    key_cache.insert(k_url.clone(), arr);
-                } else {
-                    bail!("Unexpected AES-128 key length {} from {}", bytes.len(), k_url);
-                }
+            if seen_keys.insert(k_url.clone()) {
+                unique_keys.push(k_url.clone());
             }
         }
     }
 
-    let key_cache = Arc::new(key_cache);
-    let sem = Arc::new(Semaphore::new(concurrency as usize));
-    let done_count = Arc::new(AtomicUsize::new(cp.done_indices.len()));
-    let bytes_count = Arc::new(AtomicU64::new(0));
-    let done_set: Arc<parking_lot::Mutex<Vec<usize>>> =
-        Arc::new(parking_lot::Mutex::new(cp.done_indices.clone()));
+    let mut key_cache: HashMap<String, [u8; 16]> = HashMap::with_capacity(unique_keys.len());
+    if !unique_keys.is_empty() {
+        let mut key_tasks = Vec::with_capacity(unique_keys.len());
+        for k_url in unique_keys {
+            let c = client.clone();
+            let h = (*base_headers).clone();
+            key_tasks.push(tokio::spawn(async move {
+                let resp = c.get(&k_url).headers(h).send().await?;
+                if !resp.status().is_success() {
+                    bail!("HTTP {} fetching AES-128 key {}", resp.status(), k_url);
+                }
+                let bytes = resp.bytes().await?;
+                if bytes.len() == 16 {
+                    let mut arr = [0u8; 16];
+                    arr.copy_from_slice(&bytes);
+                    Ok::<(String, [u8; 16]), anyhow::Error>((k_url, arr))
+                } else {
+                    bail!("Unexpected AES-128 key length {} from {}", bytes.len(), k_url);
+                }
+            }));
+        }
+        for task in key_tasks {
+            let (k_url, arr) = task.await??;
+            key_cache.insert(k_url, arr);
+        }
+    }
 
+    // Build O(1) lookup set of already completed segments and filter pending work
+    let done_lookup: HashSet<usize> = cp.done_indices.iter().copied().collect();
+    let mut initial_done: Vec<usize> = Vec::with_capacity(done_lookup.len());
+    let mut pending: Vec<SegmentItem> = Vec::with_capacity(total);
+    for seg in segments {
+        let out_file = seg_dir.join(format!("{prefix}_{:06}.bin", seg.index));
+        if done_lookup.contains(&seg.index) && out_file.exists() {
+            initial_done.push(seg.index);
+        } else {
+            pending.push(seg.clone());
+        }
+    }
+
+    let key_cache = Arc::new(key_cache);
+    let pending = Arc::new(pending);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let done_count = Arc::new(AtomicUsize::new(initial_done.len()));
+    let bytes_count = Arc::new(AtomicU64::new(0));
+    let done_set: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(initial_done));
+    let fatal_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let worker_count = (concurrency as usize).min(pending.len());
     {
         let mut snap = snapshot.write();
         snap.segments_total = Some(total);
-        snap.segments_done = Some(cp.done_indices.len());
+        snap.segments_done = Some(done_count.load(Ordering::Relaxed));
         snap.target_connections = concurrency;
-        snap.active_connections = concurrency;
+        snap.active_connections = worker_count as u8;
     }
 
-    let mut handles = Vec::new();
-    for seg in segments.iter().cloned() {
-        let out_file = seg_dir.join(format!("{prefix}_{:06}.bin", seg.index));
-        if cp.done_indices.contains(&seg.index) && out_file.exists() {
-            continue;
-        }
-        let permit = sem.clone().acquire_owned().await?;
-        if control.is_stopping() {
-            drop(permit);
-            break;
-        }
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    // Spawn a fixed pool of keep-alive workers pulling from `pending` so telemetry runs immediately.
+    let mut handles = Vec::with_capacity(worker_count);
+    let seg_dir_arc = Arc::new(seg_dir.to_path_buf());
+    let prefix_arc = Arc::new(prefix.to_string());
+
+    for _ in 0..worker_count {
         let client = client.clone();
-        let hdrs = build_header_map(headers);
+        let hdrs = Arc::clone(&base_headers);
         let keys = Arc::clone(&key_cache);
+        let segs = Arc::clone(&pending);
+        let cursor = Arc::clone(&next_idx);
+        let dir = Arc::clone(&seg_dir_arc);
+        let pfx = Arc::clone(&prefix_arc);
         let global_lim = Arc::clone(&global_limiter);
         let ctrl = Arc::clone(&control);
         let done_cnt = Arc::clone(&done_count);
         let bytes_cnt = Arc::clone(&bytes_count);
         let done_list = Arc::clone(&done_set);
+        let fatal = Arc::clone(&fatal_err);
 
         handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            let mut last_err = None;
-            for attempt in 0..4 {
-                if ctrl.is_stopping() {
-                    return Ok(());
+            loop {
+                if ctrl.is_stopping() || fatal.lock().is_some() {
+                    break;
                 }
-                match client.get(&seg.url).headers(hdrs.clone()).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        let raw = resp.bytes().await?;
-                        let len = raw.len();
-                        if global_lim.is_limited() || ctrl.per_download_limiter.is_limited() {
-                            acquire_both(&global_lim, &ctrl.per_download_limiter, len).await;
-                        }
-                        let mut data = raw.to_vec();
-                        if let Some(k_url) = &seg.key_uri {
-                            let key = keys
-                                .get(k_url)
-                                .ok_or_else(|| anyhow!("Missing AES-128 key"))?;
-                            let iv = seg.iv.unwrap_or_else(|| {
-                                let mut iv_bytes = [0u8; 16];
-                                iv_bytes[8..16].copy_from_slice(&seg.media_seq.to_be_bytes());
-                                iv_bytes
-                            });
-                            let dec = Aes128CbcDec::new(key.into(), &iv.into());
-                            let decrypted = dec
-                                .decrypt_padded::<Pkcs7>(&mut data)
-                                .map_err(|e| anyhow!("AES-128 decrypt error: {e:?}"))?;
-                            let plain_len = decrypted.len();
-                            data.truncate(plain_len);
-                        }
-                        tokio::fs::write(&out_file, &data).await?;
-                        bytes_cnt.fetch_add(data.len() as u64, Ordering::Relaxed);
-                        done_cnt.fetch_add(1, Ordering::Relaxed);
-                        done_list.lock().push(seg.index);
-                        return Ok::<(), anyhow::Error>(());
+                let i = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(seg) = segs.get(i) else {
+                    break;
+                };
+                let out_file = dir.join(format!("{}_{:06}.bin", pfx.as_str(), seg.index));
+                let mut last_err = None;
+                let mut succeeded = false;
+
+                for attempt in 0..4u64 {
+                    if ctrl.is_stopping() || fatal.lock().is_some() {
+                        return;
                     }
-                    Ok(resp) => {
-                        last_err = Some(anyhow!("HTTP {} for segment {}", resp.status(), seg.index));
+                    match client.get(&seg.url).headers((*hdrs).clone()).send().await {
+                        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                            Ok(raw) => {
+                                let len = raw.len();
+                                if global_lim.is_limited()
+                                    || ctrl.per_download_limiter.is_limited()
+                                {
+                                    tokio::select! {
+                                        biased;
+                                        _ = ctrl.notify.notified() => return,
+                                        _ = acquire_both(&global_lim, &ctrl.per_download_limiter, len) => {}
+                                    }
+                                }
+                                let write_res = if let Some(k_url) = &seg.key_uri {
+                                    let Some(key) = keys.get(k_url) else {
+                                        last_err = Some("Missing AES-128 key".to_string());
+                                        break;
+                                    };
+                                    let iv = seg.iv.unwrap_or_else(|| {
+                                        let mut iv_bytes = [0u8; 16];
+                                        iv_bytes[8..16]
+                                            .copy_from_slice(&seg.media_seq.to_be_bytes());
+                                        iv_bytes
+                                    });
+                                    let mut data = raw.to_vec();
+                                    let plain_res: Result<usize> = {
+                                        let dec = Aes128CbcDec::new(key.into(), &iv.into());
+                                        dec.decrypt_padded::<Pkcs7>(&mut data)
+                                            .map(|decrypted| decrypted.len())
+                                            .map_err(|e| anyhow!("AES-128 decrypt error: {e:?}"))
+                                    };
+                                    match plain_res {
+                                        Ok(plain_len) => {
+                                            data.truncate(plain_len);
+                                            tokio::fs::write(&out_file, &data)
+                                                .await
+                                                .map(|()| plain_len as u64)
+                                                .map_err(anyhow::Error::from)
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    // Zero-copy write directly from Bytes when unencrypted
+                                    tokio::fs::write(&out_file, &raw)
+                                        .await
+                                        .map(|()| len as u64)
+                                        .map_err(anyhow::Error::from)
+                                };
+
+                                match write_res {
+                                    Ok(written_len) => {
+                                        bytes_cnt.fetch_add(written_len, Ordering::Relaxed);
+                                        done_cnt.fetch_add(1, Ordering::Relaxed);
+                                        done_list.lock().push(seg.index);
+                                        succeeded = true;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        last_err = Some(e.to_string());
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                last_err = Some(e.to_string());
+                            }
+                        },
+                        Ok(resp) => {
+                            last_err =
+                                Some(format!("HTTP {} for segment {}", resp.status(), seg.index));
+                        }
+                        Err(e) => {
+                            last_err = Some(e.to_string());
+                        }
                     }
-                    Err(e) => {
-                        last_err = Some(e.into());
+
+                    tokio::select! {
+                        biased;
+                        _ = ctrl.notify.notified() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))) => {}
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(250 * (attempt + 1))).await;
+
+                if !succeeded {
+                    let mut guard = fatal.lock();
+                    if guard.is_none() {
+                        *guard = Some(
+                            last_err.unwrap_or_else(|| format!("Segment {} failed", seg.index)),
+                        );
+                    }
+                    break;
+                }
             }
-            Err(last_err.unwrap_or_else(|| anyhow!("Segment {} failed", seg.index)))
         }));
     }
 
-    // Telemetry ticker while segments complete
+    // Live telemetry + periodic checkpoint ticker while segments download
     let mut last_bytes = 0u64;
     let mut last_tick = Instant::now();
+    let mut last_cp_save = Instant::now();
+    let mut last_cp_done = done_count.load(Ordering::Relaxed);
+    let mut cp_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut history: VecDeque<u64> = VecDeque::from(vec![0u64; 120]);
     let mut ewma = 0.0f64;
 
@@ -1156,7 +1291,11 @@ async fn download_segment_batch(
         let delta = b.saturating_sub(last_bytes);
         last_bytes = b;
         let raw = delta as f64 / dt;
-        ewma = if ewma == 0.0 { raw } else { ewma * 0.78 + raw * 0.22 };
+        ewma = if ewma == 0.0 {
+            raw
+        } else {
+            ewma * 0.78 + raw * 0.22
+        };
         let inst = ewma as u64;
         if history.len() >= 120 {
             history.pop_front();
@@ -1164,26 +1303,56 @@ async fn download_segment_batch(
         history.push_back(inst);
 
         let d = done_count.load(Ordering::Relaxed);
+        let active_now = handles.iter().filter(|h| !h.is_finished()).count() as u8;
         {
             let mut snap = snapshot.write();
             snap.downloaded_bytes = b;
             snap.instant_speed_bps = inst;
             snap.avg_speed_bps = inst;
+            snap.active_connections = active_now;
             snap.segments_done = Some(d);
-            snap.speed_history = history.iter().copied().collect();
+            snap.speed_history.clear();
+            snap.speed_history.extend(history.iter().copied());
         }
 
-        if d >= total || control.is_stopping() || handles.iter().all(|h| h.is_finished()) {
+        if now.duration_since(last_cp_save) >= Duration::from_secs(2)
+            && d != last_cp_done
+            && cp_task.as_ref().map_or(true, |h| h.is_finished())
+        {
+            last_cp_save = now;
+            last_cp_done = d;
+            let done_snapshot = done_set.lock().clone();
+            let path_clone = cp_path.clone();
+            cp_task = Some(tokio::task::spawn_blocking(move || {
+                let _ = save_stream_checkpoint(&path_clone, &done_snapshot);
+            }));
+        }
+
+        if d >= total
+            || control.is_stopping()
+            || fatal_err.lock().is_some()
+            || active_now == 0
+        {
             break;
         }
     }
 
     for h in handles {
-        h.await??;
+        let _ = h.await;
+    }
+    if let Some(t) = cp_task.take() {
+        let _ = t.await;
     }
 
-    cp.done_indices = done_set.lock().clone();
-    let _ = std::fs::write(&cp_path, serde_json::to_vec(&cp)?);
+    let final_done = done_set.lock().clone();
+    let path_clone = cp_path.clone();
+    let _ = tokio::task::spawn_blocking(move || save_stream_checkpoint(&path_clone, &final_done))
+        .await;
+
+    if let Some(err) = fatal_err.lock().clone() {
+        bail!(err);
+    }
+
     Ok(())
 }
 
@@ -1256,19 +1425,27 @@ async fn mux_hls_segments(
     let final_path = resolve_unique_path(save_dir, filename);
 
     if init_mp4.exists() {
-        // fMP4 HLS: concatenate init + segments then remux via ffmpeg if present
+        // fMP4 HLS: concatenate init + segments off the async runtime using buffered streaming I/O
         let raw_mp4 = seg_dir.join("raw_fmp4.mp4");
-        {
-            use std::io::Write;
-            let mut dst = std::fs::File::create(&raw_mp4)?;
-            dst.write_all(&std::fs::read(&init_mp4)?)?;
+        let seg_dir_owned = seg_dir.to_path_buf();
+        let init_owned = init_mp4.clone();
+        let raw_owned = raw_mp4.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let dst_file = std::fs::File::create(&raw_owned)?;
+            let mut dst = BufWriter::with_capacity(256 * 1024, dst_file);
+            let mut init_src = std::fs::File::open(&init_owned)?;
+            std::io::copy(&mut init_src, &mut dst)?;
             for i in 0..seg_count {
-                let p = seg_dir.join(format!("seg_{i:06}.bin"));
+                let p = seg_dir_owned.join(format!("seg_{i:06}.bin"));
                 if p.exists() {
-                    dst.write_all(&std::fs::read(p)?)?;
+                    let mut src = std::fs::File::open(p)?;
+                    std::io::copy(&mut src, &mut dst)?;
                 }
             }
-        }
+            dst.flush()?;
+            Ok(())
+        })
+        .await??;
         if let Some(ffmpeg) = find_ffmpeg() {
             let args = vec![
                 "-y".to_string(),
@@ -1344,16 +1521,22 @@ async fn mux_hls_segments(
         filename.to_string()
     };
     let ts_path = resolve_unique_path(save_dir, &ts_name);
-    {
-        use std::io::Write;
-        let mut dst = std::fs::File::create(&ts_path)?;
+    let seg_dir_owned = seg_dir.to_path_buf();
+    let ts_owned = ts_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let dst_file = std::fs::File::create(&ts_owned)?;
+        let mut dst = BufWriter::with_capacity(256 * 1024, dst_file);
         for i in 0..seg_count {
-            let p = seg_dir.join(format!("seg_{i:06}.bin"));
+            let p = seg_dir_owned.join(format!("seg_{i:06}.bin"));
             if p.exists() {
-                dst.write_all(&std::fs::read(p)?)?;
+                let mut src = std::fs::File::open(p)?;
+                std::io::copy(&mut src, &mut dst)?;
             }
         }
-    }
+        dst.flush()?;
+        Ok(())
+    })
+    .await??;
     info!("Muxed TS fallback without ffmpeg at {}", ts_path.display());
     Ok(ts_path)
 }

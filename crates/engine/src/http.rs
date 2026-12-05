@@ -1,4 +1,4 @@
-use crate::server_info::collect_server_info;
+use crate::server_info::{build_initial_server_info, measure_tcp_rtt};
 use crate::types::{EngineSettings, ProbeResult, UserAgentMode};
 use anyhow::{Context, Result, bail};
 use parking_lot::RwLock;
@@ -9,7 +9,7 @@ use reqwest::header::{
 };
 use reqwest::{Client, StatusCode};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -84,6 +84,11 @@ pub async fn resolve_interleaved_addrs(url_str: &str) -> Vec<SocketAddr> {
     let Some(port) = parsed.port_or_known_default() else {
         return Vec::new();
     };
+    // Skip OS DNS lookup when host is already an IPv4/IPv6 literal.
+    let stripped = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = stripped.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
     let Ok(addrs) = tokio::net::lookup_host((host, port)).await else {
         return Vec::new();
     };
@@ -113,12 +118,10 @@ pub async fn resolve_interleaved_addrs(url_str: &str) -> Vec<SocketAddr> {
     out
 }
 
-/// Builds an isolated HTTP client owned by a single download worker.
-/// Never share one client across concurrent Range workers when `force_http1` is false,
-/// or HTTP/2 would multiplex all streams onto a single TCP congestion window.
-pub fn build_worker_client_pinned(
+fn build_client_internal(
     force_http1: bool,
     pin: Option<(&str, SocketAddr)>,
+    max_idle_per_host: usize,
 ) -> Result<Client> {
     let cfg = get_http_config();
     let timeout_secs = cfg.connect_timeout_secs.clamp(5, 120);
@@ -132,7 +135,7 @@ pub fn build_worker_client_pinned(
         .no_brotli()
         .no_zstd()
         .no_deflate()
-        .pool_max_idle_per_host(1)
+        .pool_max_idle_per_host(max_idle_per_host.max(1))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(30))
         .http2_adaptive_window(true)
@@ -161,8 +164,24 @@ pub fn build_worker_client_pinned(
     builder.build().context("Failed to build worker HTTP client")
 }
 
+/// Builds an isolated HTTP client owned by a single download worker.
+/// Never share one client across concurrent Range workers when `force_http1` is false,
+/// or HTTP/2 would multiplex all streams onto a single TCP congestion window.
+pub fn build_worker_client_pinned(
+    force_http1: bool,
+    pin: Option<(&str, SocketAddr)>,
+) -> Result<Client> {
+    build_client_internal(force_http1, pin, 1)
+}
+
 pub fn build_worker_client(force_http1: bool) -> Result<Client> {
-    build_worker_client_pinned(force_http1, None)
+    build_client_internal(force_http1, None, 1)
+}
+
+/// Builds a pooled HTTP client sized for concurrent HLS/DASH segment workers so
+/// keep-alive sockets stay warm across segment fetches instead of tearing down after each segment.
+pub fn build_pool_client(force_http1: bool, max_idle_per_host: usize) -> Result<Client> {
+    build_client_internal(force_http1, None, max_idle_per_host)
 }
 
 pub fn custom_user_agent(custom: &HashMap<String, String>) -> Option<String> {
@@ -322,7 +341,34 @@ fn parse_content_range_total(val: &str) -> Option<u64> {
     }
 }
 
+pub(crate) struct DownloadProbe {
+    pub result: ProbeResult,
+    /// Warm HTTP client from the probe (only present when the 1-byte 206 probe body drained cleanly).
+    pub warm_client: Option<(Client, Option<SocketAddr>)>,
+    /// Live 200 OK response stream when the server does not support Range requests, avoiding a duplicate GET.
+    pub initial_response: Option<reqwest::Response>,
+    /// Background TCP RTT measurement handle so downloads start without waiting an extra RTT.
+    pub rtt_task: Option<tokio::task::JoinHandle<Option<u64>>>,
+}
+
 pub async fn probe_url(url: &str, custom_headers: &HashMap<String, String>) -> Result<ProbeResult> {
+    let mut probed = probe_url_for_download(url, custom_headers).await?;
+    drop(probed.initial_response);
+    drop(probed.warm_client);
+    if let Some(task) = probed.rtt_task.take() {
+        if let Ok(Some(rtt)) = task.await {
+            if let Some(info) = probed.result.server_info.as_mut() {
+                info.rtt_ms = Some(rtt);
+            }
+        }
+    }
+    Ok(probed.result)
+}
+
+pub(crate) async fn probe_url_for_download(
+    url: &str,
+    custom_headers: &HashMap<String, String>,
+) -> Result<DownloadProbe> {
     let cfg = get_http_config();
     let custom_ua = custom_user_agent(custom_headers);
 
@@ -361,29 +407,31 @@ async fn probe_with_ua(
     url: &str,
     custom_headers: &HashMap<String, String>,
     ua: &str,
-) -> Result<ProbeResult> {
+) -> Result<DownloadProbe> {
     let headers = build_header_map_with_ua(custom_headers, Some(ua));
-    let is_proxied = get_http_config()
+    let cfg = get_http_config();
+    let is_proxied = cfg
         .proxy_url
         .as_deref()
         .is_some_and(|p| !p.trim().is_empty());
 
     // Try HTTP/1.1 first so multi-socket TCP parallelism is used whenever supported.
-    let ((resp, http_ttfb_ms), http1_supported) = match try_probe_request(url, &headers, true).await {
-        Ok(r) => (r, true),
-        Err(h1_err) => {
-            let r = try_probe_request(url, &headers, false)
-                .await
-                .with_context(|| format!("Probe failed (HTTP/1.1: {h1_err})"))?;
-            (r, false)
-        }
-    };
+    let ((client, resp, http_ttfb_ms), http1_supported) =
+        match try_probe_request(url, &headers, true).await {
+            Ok(r) => (r, true),
+            Err(h1_err) => {
+                let r = try_probe_request(url, &headers, false)
+                    .await
+                    .with_context(|| format!("Probe failed (HTTP/1.1: {h1_err})"))?;
+                (r, false)
+            }
+        };
 
     let status = resp.status();
     if !status.is_success() && status != StatusCode::PARTIAL_CONTENT {
         // Fallback if server rejected Range=0-0 (e.g., 416 on empty file or strict proxy)
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
-            let client = build_worker_client(http1_supported)?;
+            drop(resp);
             let req_start = Instant::now();
             let plain_resp = client.get(url).headers(headers).send().await?;
             let plain_ttfb_ms = req_start.elapsed().as_millis() as u64;
@@ -391,6 +439,7 @@ async fn probe_with_ua(
                 bail!("Server returned HTTP {}", plain_resp.status());
             }
             return Ok(finalize_probe_metadata(
+                client,
                 plain_resp,
                 url,
                 false,
@@ -398,6 +447,7 @@ async fn probe_with_ua(
                 ua.to_string(),
                 plain_ttfb_ms,
                 is_proxied,
+                cfg.enable_dual_stack,
             )
             .await);
         }
@@ -413,6 +463,7 @@ async fn probe_with_ua(
             .unwrap_or(false);
 
     Ok(finalize_probe_metadata(
+        client,
         resp,
         url,
         supports_range,
@@ -420,6 +471,7 @@ async fn probe_with_ua(
         ua.to_string(),
         http_ttfb_ms,
         is_proxied,
+        cfg.enable_dual_stack,
     )
     .await)
 }
@@ -428,7 +480,7 @@ async fn try_probe_request(
     url: &str,
     headers: &HeaderMap,
     force_http1: bool,
-) -> Result<(reqwest::Response, u64)> {
+) -> Result<(Client, reqwest::Response, u64)> {
     let client = build_worker_client(force_http1)?;
     let start = Instant::now();
     let resp = client
@@ -438,10 +490,12 @@ async fn try_probe_request(
         .send()
         .await?;
     let ttfb_ms = start.elapsed().as_millis() as u64;
-    Ok((resp, ttfb_ms))
+    Ok((client, resp, ttfb_ms))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_probe_metadata(
+    client: Client,
     resp: reqwest::Response,
     original_url: &str,
     supports_range: bool,
@@ -449,44 +503,72 @@ async fn finalize_probe_metadata(
     effective_user_agent: String,
     http_ttfb_ms: u64,
     is_proxied: bool,
-) -> ProbeResult {
+    enable_dual_stack: bool,
+) -> DownloadProbe {
     let remote_addr = resp.remote_addr();
+    let status = resp.status();
+    let content_len = resp.content_length();
     let resp_headers = resp.headers().clone();
+
     let mut meta = extract_probe_metadata(
-        resp,
+        &resp,
         original_url,
         supports_range,
         http1_supported,
         effective_user_agent,
     );
-    let final_for_dns = meta.final_url.clone();
 
-    if !is_proxied && remote_addr.is_some() {
-        let (addrs, srv) = tokio::join!(
-            resolve_interleaved_addrs(&final_for_dns),
-            collect_server_info(&resp_headers, remote_addr, None, http_ttfb_ms, false)
-        );
-        meta.resolved_addrs = addrs;
-        meta.server_info = srv;
+    let mut warm_client = None;
+    let mut initial_response = None;
+
+    if status == StatusCode::PARTIAL_CONTENT && content_len == Some(1) {
+        // Drain the 1-byte 206 probe payload so the keep-alive TCP+TLS socket stays warm for Worker #1.
+        if matches!(
+            tokio::time::timeout(Duration::from_millis(500), resp.bytes()).await,
+            Ok(Ok(_))
+        ) {
+            warm_client = Some((client, remote_addr));
+        }
+    } else if status == StatusCode::OK && (!supports_range || meta.total_size.is_none()) {
+        // Keep the open 200 OK body stream so single-stream downloads avoid a redundant GET.
+        initial_response = Some(resp);
     } else {
-        let addrs = resolve_interleaved_addrs(&final_for_dns).await;
-        let fallback_addr = addrs.first().copied();
-        meta.resolved_addrs = addrs;
-        meta.server_info = collect_server_info(
-            &resp_headers,
-            remote_addr,
-            fallback_addr,
-            http_ttfb_ms,
-            is_proxied,
-        )
-        .await;
+        drop(resp);
     }
 
-    meta
+    let addrs = if enable_dual_stack && !is_proxied {
+        resolve_interleaved_addrs(&meta.final_url).await
+    } else if !is_proxied && remote_addr.is_none() {
+        resolve_interleaved_addrs(&meta.final_url).await
+    } else {
+        Vec::new()
+    };
+    let fallback_addr = addrs.first().copied();
+    meta.resolved_addrs = addrs;
+
+    let (server_info, rtt_target) = build_initial_server_info(
+        &resp_headers,
+        remote_addr,
+        fallback_addr,
+        http_ttfb_ms,
+        is_proxied,
+    );
+    meta.server_info = server_info;
+
+    let rtt_task = rtt_target.map(|addr| {
+        tokio::spawn(async move { measure_tcp_rtt(addr, Duration::from_secs(2)).await })
+    });
+
+    DownloadProbe {
+        result: meta,
+        warm_client,
+        initial_response,
+        rtt_task,
+    }
 }
 
 fn extract_probe_metadata(
-    resp: reqwest::Response,
+    resp: &reqwest::Response,
     original_url: &str,
     supports_range: bool,
     http1_supported: bool,
@@ -527,16 +609,12 @@ fn extract_probe_metadata(
         .get(CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_content_disposition_filename)
-        .unwrap_or_else(|| infer_filename_from_url(&final_url))
-        ;
+        .unwrap_or_else(|| infer_filename_from_url(&final_url));
     let filename = if filename == "download.bin" {
         infer_filename_from_url(original_url)
     } else {
         filename
     };
-
-    // Explicitly drop response body immediately without reading full payload.
-    drop(resp);
 
     ProbeResult {
         final_url,
@@ -571,5 +649,16 @@ mod tests {
                 .as_deref(),
             Some("bad_name_.tar.gz")
         );
+    }
+
+    #[tokio::test]
+    async fn resolves_ip_literals_without_dns() {
+        let v4 = resolve_interleaved_addrs("http://127.0.0.1:8080/file.bin").await;
+        assert_eq!(v4.len(), 1);
+        assert_eq!(v4[0].to_string(), "127.0.0.1:8080");
+
+        let v6 = resolve_interleaved_addrs("https://[::1]/file.bin").await;
+        assert_eq!(v6.len(), 1);
+        assert_eq!(v6[0].to_string(), "[::1]:443");
     }
 }

@@ -305,6 +305,41 @@ pub async fn measure_tcp_rtt(addr: SocketAddr, timeout: Duration) -> Option<u64>
     }
 }
 
+/// Builds initial server metadata immediately from HTTP response headers without waiting
+/// for a TCP RTT probe, returning both the partial `ServerInfo` and the socket address to probe.
+pub fn build_initial_server_info(
+    headers: &HeaderMap,
+    remote_addr: Option<SocketAddr>,
+    fallback_addr: Option<SocketAddr>,
+    http_ttfb_ms: u64,
+    is_proxied: bool,
+) -> (Option<ServerInfo>, Option<SocketAddr>) {
+    let (cdn, pop_code, location) = parse_cdn_headers(headers);
+    let rtt_target = if !is_proxied {
+        remote_addr.or(fallback_addr)
+    } else {
+        None
+    };
+
+    let (ip, is_ipv6) = match rtt_target {
+        Some(addr) => (Some(addr.ip().to_string()), Some(addr.is_ipv6())),
+        None => (None, None),
+    };
+
+    let info = ServerInfo {
+        ip,
+        is_ipv6,
+        rtt_ms: None,
+        http_ttfb_ms: Some(http_ttfb_ms),
+        cdn,
+        pop_code,
+        location,
+    };
+
+    let info_opt = if info.is_empty() { None } else { Some(info) };
+    (info_opt, rtt_target)
+}
+
 /// Collects server IP, RTT, HTTP TTFB, and CDN PoP location metadata from probe/manifest responses.
 pub async fn collect_server_info(
     headers: &HeaderMap,
@@ -313,34 +348,15 @@ pub async fn collect_server_info(
     http_ttfb_ms: u64,
     is_proxied: bool,
 ) -> Option<ServerInfo> {
-    let (cdn, pop_code, location) = parse_cdn_headers(headers);
-
-    let (ip, is_ipv6, rtt_ms) = if !is_proxied {
-        if let Some(addr) = remote_addr.or(fallback_addr) {
-            let rtt = measure_tcp_rtt(addr, Duration::from_secs(3)).await;
-            (Some(addr.ip().to_string()), Some(addr.is_ipv6()), rtt)
-        } else {
-            (None, None, None)
+    let (mut info_opt, rtt_target) =
+        build_initial_server_info(headers, remote_addr, fallback_addr, http_ttfb_ms, is_proxied);
+    if let Some(addr) = rtt_target {
+        let rtt = measure_tcp_rtt(addr, Duration::from_secs(3)).await;
+        if let Some(info) = info_opt.as_mut() {
+            info.rtt_ms = rtt;
         }
-    } else {
-        (None, None, None)
-    };
-
-    let info = ServerInfo {
-        ip,
-        is_ipv6,
-        rtt_ms,
-        http_ttfb_ms: Some(http_ttfb_ms),
-        cdn,
-        pop_code,
-        location,
-    };
-
-    if info.is_empty() {
-        None
-    } else {
-        Some(info)
     }
+    info_opt
 }
 
 #[cfg(test)]

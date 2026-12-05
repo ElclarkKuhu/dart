@@ -2,30 +2,69 @@ use crate::types::ChecksumStatus;
 use anyhow::{Context, Result};
 use md5::Md5;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::Path;
-use tokio::io::AsyncReadExt;
+
+const HASH_BUF_BYTES: usize = 1024 * 1024; // 1 MiB sequential read buffer
 
 pub async fn compute_hashes(path: &Path) -> Result<(String, String)> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("Failed to open {} for hashing", path.display()))?;
+    let path_owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&path_owned)
+            .with_context(|| format!("Failed to open {} for hashing", path_owned.display()))?;
 
-    let mut md5_hasher = Md5::new();
-    let mut sha256_hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
+        let mut md5_hasher = Md5::new();
+        let mut sha256_hasher = Sha256::new();
+        let mut buf = vec![0u8; HASH_BUF_BYTES];
 
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            md5_hasher.update(&buf[..n]);
+            sha256_hasher.update(&buf[..n]);
         }
-        md5_hasher.update(&buf[..n]);
-        sha256_hasher.update(&buf[..n]);
-    }
 
-    let md5_hex = hex::encode(md5_hasher.finalize());
-    let sha256_hex = hex::encode(sha256_hasher.finalize());
-    Ok((md5_hex, sha256_hex))
+        let md5_hex = hex::encode(md5_hasher.finalize());
+        let sha256_hex = hex::encode(sha256_hasher.finalize());
+        Ok((md5_hex, sha256_hex))
+    })
+    .await
+    .context("Checksum worker task panicked")?
+}
+
+async fn compute_single_hash(path: &Path, is_md5: bool) -> Result<String> {
+    let path_owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&path_owned)
+            .with_context(|| format!("Failed to open {} for hashing", path_owned.display()))?;
+        let mut buf = vec![0u8; HASH_BUF_BYTES];
+
+        if is_md5 {
+            let mut hasher = Md5::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(hex::encode(hasher.finalize()))
+        } else {
+            let mut hasher = Sha256::new();
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(hex::encode(hasher.finalize()))
+        }
+    })
+    .await
+    .context("Checksum worker task panicked")?
 }
 
 pub async fn verify_checksum(path: &Path, expected_raw: &str) -> ChecksumStatus {
@@ -44,31 +83,21 @@ pub async fn verify_checksum(path: &Path, expected_raw: &str) -> ChecksumStatus 
         );
     }
 
-    match compute_hashes(path).await {
-        Ok((md5_hex, sha256_hex)) => {
-            if cleaned.len() == 32 {
-                if md5_hex == cleaned {
-                    ChecksumStatus::Verified {
-                        algorithm: "MD5".to_string(),
-                        digest: md5_hex,
-                    }
-                } else {
-                    ChecksumStatus::Mismatch {
-                        algorithm: "MD5".to_string(),
-                        expected: cleaned,
-                        actual: md5_hex,
-                    }
-                }
-            } else if sha256_hex == cleaned {
+    let is_md5 = cleaned.len() == 32;
+    let algorithm = if is_md5 { "MD5" } else { "SHA-256" };
+
+    match compute_single_hash(path, is_md5).await {
+        Ok(actual) => {
+            if actual == cleaned {
                 ChecksumStatus::Verified {
-                    algorithm: "SHA-256".to_string(),
-                    digest: sha256_hex,
+                    algorithm: algorithm.to_string(),
+                    digest: actual,
                 }
             } else {
                 ChecksumStatus::Mismatch {
-                    algorithm: "SHA-256".to_string(),
+                    algorithm: algorithm.to_string(),
                     expected: cleaned,
-                    actual: sha256_hex,
+                    actual,
                 }
             }
         }

@@ -11,12 +11,25 @@ impl RangeSet {
         Self { ranges: Vec::new() }
     }
 
-    pub fn from_ranges(ranges: Vec<(u64, u64)>) -> Self {
-        let mut set = Self::new();
-        for (s, e) in ranges {
-            set.insert(s, e);
+    pub fn from_ranges(mut ranges: Vec<(u64, u64)>) -> Self {
+        ranges.retain(|&(s, e)| s < e);
+        if ranges.len() <= 1 {
+            return Self { ranges };
         }
-        set
+        ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        Self { ranges: merged }
     }
 
     pub fn as_slice(&self) -> &[(u64, u64)] {
@@ -31,29 +44,27 @@ impl RangeSet {
         if start >= end {
             return;
         }
-        let mut new_start = start;
-        let mut new_end = end;
-        let mut inserted = false;
-        let mut out = Vec::with_capacity(self.ranges.len() + 1);
+        let idx = self.ranges.partition_point(|&(_, r_end)| r_end < start);
+        if idx == self.ranges.len() {
+            self.ranges.push((start, end));
+            return;
+        }
+        if self.ranges[idx].0 > end {
+            self.ranges.insert(idx, (start, end));
+            return;
+        }
 
-        for &(r_start, r_end) in &self.ranges {
-            if r_end < new_start {
-                out.push((r_start, r_end));
-            } else if r_start > new_end {
-                if !inserted {
-                    out.push((new_start, new_end));
-                    inserted = true;
-                }
-                out.push((r_start, r_end));
-            } else {
-                new_start = new_start.min(r_start);
-                new_end = new_end.max(r_end);
-            }
+        let new_start = start.min(self.ranges[idx].0);
+        let mut new_end = end;
+        let mut merge_end = idx;
+        while merge_end < self.ranges.len() && self.ranges[merge_end].0 <= new_end {
+            new_end = new_end.max(self.ranges[merge_end].1);
+            merge_end += 1;
         }
-        if !inserted {
-            out.push((new_start, new_end));
+        self.ranges[idx] = (new_start, new_end);
+        if merge_end > idx + 1 {
+            self.ranges.drain(idx + 1..merge_end);
         }
-        self.ranges = out;
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -120,5 +131,25 @@ mod tests {
         rs.insert(70, 100);
         assert!(rs.missing_gaps(100).is_empty());
         assert!(rs.is_complete(100));
+    }
+
+    #[test]
+    fn from_ranges_sorts_and_coalesces_in_place() {
+        let rs = RangeSet::from_ranges(vec![(30, 40), (0, 10), (5, 20), (20, 30), (50, 50)]);
+        assert_eq!(rs.as_slice(), &[(0, 40)]);
+        assert_eq!(rs.total_bytes(), 40);
+    }
+
+    #[test]
+    fn bridges_multiple_ranges_and_preserves_order() {
+        let mut rs = RangeSet::new();
+        rs.insert(0, 10);
+        rs.insert(20, 30);
+        rs.insert(40, 50);
+        rs.insert(12, 18);
+        assert_eq!(rs.as_slice(), &[(0, 10), (12, 18), (20, 30), (40, 50)]);
+
+        rs.insert(10, 42);
+        assert_eq!(rs.as_slice(), &[(0, 50)]);
     }
 }

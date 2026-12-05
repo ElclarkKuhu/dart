@@ -166,6 +166,19 @@ pub struct MetaCheckpoint {
     pub headers: HashMap<String, String>,
 }
 
+pub(crate) fn atomic_replace(tmp_path: &Path, dst_path: &Path) -> Result<()> {
+    // std::fs::rename uses atomic replace semantics on both Windows NTFS
+    // (SetFileInformationByHandle / MoveFileExW MOVEFILE_REPLACE_EXISTING) and POSIX.
+    if std::fs::rename(tmp_path, dst_path).is_ok() {
+        return Ok(());
+    }
+    if dst_path.exists() {
+        let _ = std::fs::remove_file(dst_path);
+    }
+    std::fs::rename(tmp_path, dst_path)?;
+    Ok(())
+}
+
 impl MetaCheckpoint {
     pub fn load(meta_path: &Path) -> Result<Self> {
         let bytes = std::fs::read(meta_path)
@@ -177,15 +190,14 @@ impl MetaCheckpoint {
 
     pub fn save_atomic(&self, meta_path: &Path) -> Result<()> {
         if let Some(parent) = meta_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let tmp_path = meta_path.with_extension("meta.tmp");
-        let json = serde_json::to_vec_pretty(self)?;
+        let json = serde_json::to_vec(self)?;
         std::fs::write(&tmp_path, json)?;
-        if meta_path.exists() {
-            let _ = std::fs::remove_file(meta_path);
-        }
-        std::fs::rename(&tmp_path, meta_path)?;
+        atomic_replace(&tmp_path, meta_path)?;
         Ok(())
     }
 
