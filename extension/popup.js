@@ -3,6 +3,7 @@ const pairHint = document.getElementById("pair-hint");
 const retryHostBtn = document.getElementById("retry-host-btn");
 const copyIdBtn = document.getElementById("copy-id-btn");
 const optIntercept = document.getElementById("opt-intercept");
+const optTorrents = document.getElementById("opt-torrents");
 const optSniff = document.getElementById("opt-sniff");
 const optMinMb = document.getElementById("opt-min-mb");
 const manualUrl = document.getElementById("manual-url");
@@ -51,6 +52,7 @@ async function init() {
   chrome.runtime.sendMessage({ type: "get_settings" }, (settings) => {
     if (!settings) return;
     optIntercept.checked = Boolean(settings.interceptDownloads);
+    optTorrents.checked = settings.interceptTorrents !== false;
     optSniff.checked = Boolean(settings.sniffStreams);
     optMinMb.value = String(settings.minSizeMb ?? 1);
   });
@@ -60,29 +62,48 @@ async function init() {
       type: "save_settings",
       settings: {
         interceptDownloads: optIntercept.checked,
+        interceptTorrents: optTorrents.checked,
         sniffStreams: optSniff.checked,
         minSizeMb: Math.max(0, parseInt(optMinMb.value || "0", 10) || 0)
       }
     });
   };
   optIntercept.addEventListener("change", saveSettings);
+  optTorrents.addEventListener("change", saveSettings);
   optSniff.addEventListener("change", saveSettings);
   optMinMb.addEventListener("change", saveSettings);
 
-  sendUrlBtn.addEventListener("click", () => {
+  const sendManualUrl = () => {
     const url = manualUrl.value.trim();
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      showToast("Enter a valid http(s) URL");
+    const isHttp = /^https?:\/\//i.test(url);
+    const isMagnet = /^magnet:\?/i.test(url);
+    if (!isHttp && !isMagnet) {
+      showToast("Enter a valid http(s) or magnet: URL");
       return;
     }
-    chrome.runtime.sendMessage({ type: "send_download", url }, (res) => {
-      if (res && res.ok) {
-        manualUrl.value = "";
-        showToast("Sent to Dart!");
-      } else {
-        showToast((res && res.error) || "Failed to send");
+    chrome.runtime.sendMessage(
+      {
+        type: "send_download",
+        url,
+        kind: isMagnet ? "Torrent" : undefined
+      },
+      (res) => {
+        if (res && res.ok) {
+          manualUrl.value = "";
+          showToast(isMagnet ? "Magnet sent to Dart!" : "Sent to Dart!");
+        } else {
+          showToast((res && res.error) || "Failed to send");
+        }
       }
-    });
+    );
+  };
+
+  sendUrlBtn.addEventListener("click", sendManualUrl);
+  manualUrl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      sendManualUrl();
+    }
   });
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });

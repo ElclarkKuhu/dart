@@ -6,16 +6,20 @@ use crate::storage::{MetaCheckpoint, meta_path_for, part_path_for};
 use crate::store::{
     default_data_dir, load_settings, load_state, save_settings, save_state,
 };
-use crate::stream::{detect_stream_kind, probe_stream as stream_probe, run_stream_download};
+use crate::stream::{probe_stream as stream_probe, run_stream_download};
+use crate::torrent::{
+    TorrentRuntime, detect_download_kind, extract_magnet_info_hash, infer_torrent_display_name,
+    parse_local_torrent_path, parse_torrent_file, run_torrent_download,
+};
 use crate::types::{
     ChecksumStatus, DownloadId, DownloadKind, DownloadRequest, DownloadSnapshot, DownloadStatus,
-    EngineSettings, ProbeResult, StreamProbe,
+    EngineSettings, ProbeResult, SeedingPolicy, StreamProbe, TorrentInfo, TorrentProbe,
 };
 use anyhow::{Result, bail};
 use chrono::Utc;
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::runtime::Handle;
 use tracing::{error, info};
@@ -31,6 +35,7 @@ pub struct DownloadManager {
     data_dir: PathBuf,
     settings: RwLock<EngineSettings>,
     global_limiter: Arc<TokenBucket>,
+    torrent_runtime: Arc<TorrentRuntime>,
     entries: RwLock<HashMap<DownloadId, DownloadEntry>>,
     order: RwLock<Vec<DownloadId>>,
 }
@@ -44,6 +49,7 @@ impl DownloadManager {
         let settings = load_settings(&data_dir);
         set_http_config(HttpClientConfig::from(&settings));
         let global_limiter = TokenBucket::new(settings.global_speed_limit_bps);
+        let torrent_runtime = Arc::new(TorrentRuntime::new(data_dir.clone()));
         let restored = load_state(&data_dir);
 
         let mut map = HashMap::new();
@@ -64,6 +70,7 @@ impl DownloadManager {
             data_dir,
             settings: RwLock::new(settings),
             global_limiter,
+            torrent_runtime,
             entries: RwLock::new(map),
             order: RwLock::new(order),
         })
@@ -80,9 +87,15 @@ impl DownloadManager {
     pub fn update_settings(self: &Arc<Self>, new_settings: EngineSettings) -> Result<()> {
         self.global_limiter
             .set_limit(new_settings.global_speed_limit_bps);
+        self.torrent_runtime.apply_live_rate_limits(&new_settings);
         set_http_config(HttpClientConfig::from(&new_settings));
         save_settings(&self.data_dir, &new_settings)?;
+        let reload_settings = new_settings.clone();
         *self.settings.write() = new_settings;
+        let runtime = Arc::clone(&self.torrent_runtime);
+        self.rt.spawn(async move {
+            runtime.maybe_reload_if_idle(&reload_settings).await;
+        });
         self.pump_queue();
         Ok(())
     }
@@ -91,6 +104,7 @@ impl DownloadManager {
         let mut entries = self.entries.write();
         let mut order = self.order.write();
         let mut removed = 0usize;
+        let mut removed_torrents: Vec<(DownloadId, Option<String>)> = Vec::new();
         order.retain(|id| {
             let remove = entries
                 .get(id)
@@ -102,7 +116,17 @@ impl DownloadManager {
                 })
                 .unwrap_or(true);
             if remove {
-                entries.remove(id);
+                if let Some(entry) = entries.remove(id) {
+                    let s = entry.snapshot.read();
+                    if s.kind == DownloadKind::Torrent {
+                        let hash = s
+                            .torrent
+                            .as_ref()
+                            .map(|t| t.info_hash.clone())
+                            .filter(|h| !h.is_empty());
+                        removed_torrents.push((*id, hash));
+                    }
+                }
                 removed += 1;
                 false
             } else {
@@ -111,6 +135,17 @@ impl DownloadManager {
         });
         drop(order);
         drop(entries);
+        if !removed_torrents.is_empty() {
+            let runtime = Arc::clone(&self.torrent_runtime);
+            self.rt.spawn(async move {
+                for (tid, hash) in removed_torrents {
+                    runtime.remove_cached_torrent_meta(tid);
+                    if let Some(h) = hash {
+                        runtime.delete_from_session(&h, false).await;
+                    }
+                }
+            });
+        }
         if removed > 0 {
             self.persist_state();
         }
@@ -121,6 +156,7 @@ impl DownloadManager {
         let mut s = self.settings.write();
         s.global_speed_limit_bps = limit_bps;
         self.global_limiter.set_limit(limit_bps);
+        self.torrent_runtime.apply_live_rate_limits(&s);
         save_settings(&self.data_dir, &s)?;
         Ok(())
     }
@@ -151,21 +187,194 @@ impl DownloadManager {
         stream_probe(url, headers, kind_hint).await
     }
 
+    /// Probes a local `.torrent` file offline without touching the network or BitTorrent session.
+    pub fn probe_torrent_file(path: &Path) -> Result<TorrentProbe> {
+        parse_torrent_file(path)
+    }
+
+    /// Probes a local `.torrent` file, HTTP(S) `.torrent` URL, or `magnet:?...` URI
+    /// and returns its metadata and file list.
+    pub async fn probe_torrent(
+        self: &Arc<Self>,
+        source: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<TorrentProbe> {
+        let settings = self.settings();
+        let known = self.known_torrent_snapshots();
+        self.torrent_runtime
+            .probe_torrent(source, headers, &settings, &known)
+            .await
+    }
+
+    /// Updates the selected file indices for an existing torrent download.
+    pub fn update_torrent_files(
+        self: &Arc<Self>,
+        id: DownloadId,
+        selected_files: Vec<usize>,
+    ) -> Result<()> {
+        if selected_files.is_empty() {
+            bail!("At least one file must be selected");
+        }
+        let info_hash = {
+            let entries = self.entries.read();
+            let Some(entry) = entries.get(&id) else {
+                bail!("Download not found");
+            };
+            let mut snap = entry.snapshot.write();
+            if snap.kind != DownloadKind::Torrent {
+                bail!("Download is not a BitTorrent download");
+            }
+            let t = snap.torrent.get_or_insert_with(TorrentInfo::default);
+            t.selected_files = Some(selected_files.clone());
+            for f in &mut t.files {
+                f.selected = selected_files.contains(&f.index);
+            }
+            if t.info_hash.is_empty() {
+                None
+            } else {
+                Some(t.info_hash.clone())
+            }
+        };
+        self.persist_state();
+        if let Some(hash) = info_hash {
+            let runtime = Arc::clone(&self.torrent_runtime);
+            self.rt.spawn(async move {
+                if let Err(err) = runtime.update_only_files(&hash, &selected_files).await {
+                    error!("Failed updating selected files for torrent {}: {}", id, err);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Overrides the seeding policy for a specific torrent (`None` reverts to global setting).
+    pub fn set_torrent_seeding_policy(&self, id: DownloadId, policy: Option<SeedingPolicy>) {
+        {
+            let entries = self.entries.read();
+            if let Some(entry) = entries.get(&id) {
+                let mut snap = entry.snapshot.write();
+                if snap.kind == DownloadKind::Torrent {
+                    let t = snap.torrent.get_or_insert_with(TorrentInfo::default);
+                    t.seeding_policy_override = policy;
+                }
+                if let Some(ctrl) = &entry.control {
+                    ctrl.notify.notify_waiters();
+                }
+            }
+        }
+        self.persist_state();
+    }
+
+    /// Stops a currently seeding torrent cleanly and transitions it to `Completed`.
+    pub fn stop_seeding(&self, id: DownloadId) {
+        self.set_torrent_seeding_policy(id, Some(SeedingPolicy::PauseOnComplete));
+    }
+
+    fn known_torrent_snapshots(&self) -> Vec<(Option<String>, DownloadStatus)> {
+        self.entries
+            .read()
+            .values()
+            .filter_map(|e| {
+                let s = e.snapshot.read();
+                if s.kind == DownloadKind::Torrent {
+                    let hash = s
+                        .torrent
+                        .as_ref()
+                        .map(|t| t.info_hash.clone())
+                        .filter(|h| !h.is_empty());
+                    Some((hash, s.status.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     pub fn add_download(self: &Arc<Self>, req: DownloadRequest) -> DownloadId {
         let id = Uuid::new_v4();
         let kind = req
             .kind
-            .or_else(|| detect_stream_kind(&req.url, None))
-            .unwrap_or(DownloadKind::Http);
+            .unwrap_or_else(|| detect_download_kind(&req.url, None));
         let explicit_filename = req
             .filename
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
+
+        let local_torrent_probe = if kind == DownloadKind::Torrent {
+            parse_local_torrent_path(&req.url)
+                .filter(|p| p.exists())
+                .and_then(|p| parse_torrent_file(&p).ok())
+        } else {
+            None
+        };
+
         let filename = req
             .filename
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| infer_filename_from_url(&req.url));
+            .or_else(|| local_torrent_probe.as_ref().map(|p| p.name.clone()))
+            .unwrap_or_else(|| {
+                if kind == DownloadKind::Torrent {
+                    infer_torrent_display_name(&req.url)
+                } else {
+                    infer_filename_from_url(&req.url)
+                }
+            });
+
+        let (initial_total_bytes, initial_segments_total, initial_torrent) =
+            if kind == DownloadKind::Torrent {
+                if let Some(probe) = local_torrent_probe {
+                    let total_selected: u64 = probe
+                        .files
+                        .iter()
+                        .filter(|f| {
+                            req.selected_files
+                                .as_deref()
+                                .is_none_or(|sel| sel.contains(&f.index))
+                        })
+                        .map(|f| f.length)
+                        .sum();
+                    let files = probe
+                        .files
+                        .into_iter()
+                        .map(|mut f| {
+                            f.selected = req
+                                .selected_files
+                                .as_deref()
+                                .is_none_or(|sel| sel.contains(&f.index));
+                            f
+                        })
+                        .collect();
+                    let info = TorrentInfo {
+                        info_hash: probe.info_hash,
+                        total_pieces: probe.total_pieces,
+                        piece_length: probe.piece_length,
+                        is_private: probe.is_private,
+                        metadata_resolved: true,
+                        selected_files: req.selected_files,
+                        seeding_policy_override: req.seeding_policy,
+                        upload_speed_limit_bps: req.upload_speed_limit_bps,
+                        files,
+                        ..Default::default()
+                    };
+                    (
+                        Some(total_selected),
+                        Some(probe.total_pieces as usize),
+                        Some(info),
+                    )
+                } else {
+                    let info = TorrentInfo {
+                        info_hash: extract_magnet_info_hash(&req.url).unwrap_or_default(),
+                        selected_files: req.selected_files,
+                        seeding_policy_override: req.seeding_policy,
+                        upload_speed_limit_bps: req.upload_speed_limit_bps,
+                        ..Default::default()
+                    };
+                    (None, None, Some(info))
+                }
+            } else {
+                (None, None, None)
+            };
 
         let save_path = req.save_dir.join(&filename);
         let snap = DownloadSnapshot {
@@ -182,12 +391,12 @@ impl DownloadManager {
             } else {
                 DownloadStatus::Paused
             },
-            total_bytes: None,
+            total_bytes: initial_total_bytes,
             downloaded_bytes: 0,
             instant_speed_bps: 0,
             avg_speed_bps: 0,
             eta_secs: None,
-            resumable: false,
+            resumable: kind == DownloadKind::Torrent,
             active_connections: 0,
             target_connections: 0,
             max_connections: req.max_connections.max(1),
@@ -201,9 +410,14 @@ impl DownloadManager {
             last_modified: None,
             headers: req.headers,
             selected_variant: req.selected_variant,
-            segments_total: None,
-            segments_done: None,
+            segments_total: initial_segments_total,
+            segments_done: if kind == DownloadKind::Torrent && initial_segments_total.is_some() {
+                Some(0)
+            } else {
+                None
+            },
             server_info: None,
+            torrent: initial_torrent,
             created_at: Utc::now(),
             completed_at: None,
         };
@@ -286,16 +500,42 @@ impl DownloadManager {
     }
 
     pub fn cancel(&self, id: DownloadId) {
-        let entries = self.entries.read();
-        if let Some(entry) = entries.get(&id) {
-            if let Some(ctrl) = &entry.control {
-                ctrl.request_cancel();
+        let inactive_torrent_cleanup = {
+            let entries = self.entries.read();
+            if let Some(entry) = entries.get(&id) {
+                if let Some(ctrl) = &entry.control {
+                    ctrl.request_cancel();
+                    None
+                } else {
+                    let mut snap = entry.snapshot.write();
+                    let was_completed = snap.status == DownloadStatus::Completed
+                        || snap.completed_at.is_some();
+                    snap.status = DownloadStatus::Cancelled;
+                    if snap.kind == DownloadKind::Torrent {
+                        let hash = snap
+                            .torrent
+                            .as_ref()
+                            .map(|t| t.info_hash.clone())
+                            .filter(|h| !h.is_empty());
+                        Some((hash, !was_completed))
+                    } else {
+                        let _ = std::fs::remove_file(part_path_for(&snap.save_dir, &snap.filename));
+                        let _ = std::fs::remove_file(meta_path_for(&snap.save_dir, &snap.filename));
+                        None
+                    }
+                }
             } else {
-                let mut snap = entry.snapshot.write();
-                snap.status = DownloadStatus::Cancelled;
-                let _ = std::fs::remove_file(part_path_for(&snap.save_dir, &snap.filename));
-                let _ = std::fs::remove_file(meta_path_for(&snap.save_dir, &snap.filename));
+                None
             }
+        };
+        if let Some((hash_opt, delete_partial)) = inactive_torrent_cleanup {
+            let runtime = Arc::clone(&self.torrent_runtime);
+            self.rt.spawn(async move {
+                runtime.remove_cached_torrent_meta(id);
+                if let Some(hash) = hash_opt {
+                    runtime.delete_from_session(&hash, delete_partial).await;
+                }
+            });
         }
         self.persist_state();
     }
@@ -306,15 +546,48 @@ impl DownloadManager {
             let entry = entries.remove(&id);
             self.order.write().retain(|&x| x != id);
             entry.map(|e| {
+                let snap = e.snapshot.read().clone();
                 if let Some(ctrl) = &e.control {
-                    ctrl.request_cancel();
+                    if snap.kind == DownloadKind::Torrent {
+                        // Pause the worker loop so the spawned delete_from_session is the sole
+                        // authority for removing session state and honoring `delete_files`.
+                        ctrl.request_pause();
+                    } else {
+                        ctrl.request_cancel();
+                    }
                 }
-                e.snapshot.read().clone()
+                snap
             })
         };
 
-        if delete_files {
-            if let Some(snap) = removed_snap {
+        if let Some(snap) = removed_snap {
+            if snap.kind == DownloadKind::Torrent {
+                let hash = snap
+                    .torrent
+                    .as_ref()
+                    .map(|t| t.info_hash.clone())
+                    .filter(|h| !h.is_empty());
+                let save_path = snap.save_path.clone();
+                let save_dir = snap.save_dir.clone();
+                let runtime = Arc::clone(&self.torrent_runtime);
+                self.rt.spawn(async move {
+                    runtime.remove_cached_torrent_meta(id);
+                    if let Some(h) = hash {
+                        runtime.delete_from_session(&h, delete_files).await;
+                    }
+                    if delete_files {
+                        // Fallback cleanup if the torrent was not currently loaded in the session.
+                        if save_path.is_file() {
+                            let _ = std::fs::remove_file(&save_path);
+                        } else if save_path.is_dir()
+                            && save_path != save_dir
+                            && save_path.starts_with(&save_dir)
+                        {
+                            let _ = std::fs::remove_dir_all(&save_path);
+                        }
+                    }
+                });
+            } else if delete_files {
                 let _ = std::fs::remove_file(&snap.save_path);
                 let _ = std::fs::remove_file(part_path_for(&snap.save_dir, &snap.filename));
                 let _ = std::fs::remove_file(meta_path_for(&snap.save_dir, &snap.filename));
@@ -445,7 +718,7 @@ impl DownloadManager {
             let entries = self.entries.read();
             let active_count = entries
                 .values()
-                .filter(|e| e.snapshot.read().status.is_active())
+                .filter(|e| e.snapshot.read().status.is_downloading())
                 .count();
             if active_count >= max_concurrent {
                 return;
@@ -548,12 +821,36 @@ impl DownloadManager {
                     )
                     .await
                 }
+                DownloadKind::Torrent => {
+                    let runtime = Arc::clone(&manager.torrent_runtime);
+                    let mgr_for_settings = Arc::clone(&manager);
+                    let settings_getter: Arc<dyn Fn() -> EngineSettings + Send + Sync> =
+                        Arc::new(move || mgr_for_settings.settings());
+                    let mgr_for_persist = Arc::clone(&manager);
+                    let persist_cb: Arc<dyn Fn() + Send + Sync> =
+                        Arc::new(move || mgr_for_persist.persist_state());
+                    let known = manager.known_torrent_snapshots();
+                    run_torrent_download(
+                        id,
+                        url,
+                        headers,
+                        save_dir,
+                        filename_opt,
+                        runtime,
+                        settings_getter,
+                        persist_cb,
+                        known,
+                        ctrl,
+                        Arc::clone(&snap_arc),
+                    )
+                    .await
+                }
             };
 
             match result {
                 Ok(final_path) => {
                     info!("Download {} completed -> {}", id, final_path.display());
-                    if manager.settings.read().auto_verify_checksum {
+                    if manager.settings.read().auto_verify_checksum && final_path.is_file() {
                         if let Some(expected) = expected_checksum {
                             snap_arc.write().checksum_result = Some(ChecksumStatus::Verifying);
                             let status = run_checksum(&final_path, &expected).await;
@@ -570,6 +867,11 @@ impl DownloadManager {
                         snap.instant_speed_bps = 0;
                         snap.active_connections = 0;
                         snap.workers.clear();
+                        if let Some(t) = &mut snap.torrent {
+                            t.upload_speed_bps = 0;
+                            t.peers_connected = 0;
+                            t.seeders = 0;
+                        }
                     }
                 }
             }

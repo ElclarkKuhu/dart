@@ -11,6 +11,7 @@ pub enum DownloadKind {
     Http,
     Hls,
     Dash,
+    Torrent,
 }
 
 impl Default for DownloadKind {
@@ -26,6 +27,7 @@ pub enum DownloadStatus {
     Downloading,
     Paused,
     Muxing,
+    Seeding,
     Completed,
     Failed(String),
     Cancelled,
@@ -33,6 +35,13 @@ pub enum DownloadStatus {
 
 impl DownloadStatus {
     pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Probing | Self::Downloading | Self::Muxing | Self::Seeding
+        )
+    }
+
+    pub fn is_downloading(&self) -> bool {
         matches!(self, Self::Probing | Self::Downloading | Self::Muxing)
     }
 
@@ -47,6 +56,7 @@ impl DownloadStatus {
             Self::Downloading => "Downloading",
             Self::Paused => "Paused",
             Self::Muxing => "Muxing",
+            Self::Seeding => "Seeding",
             Self::Completed => "Completed",
             Self::Failed(_) => "Failed",
             Self::Cancelled => "Cancelled",
@@ -85,6 +95,95 @@ pub enum ChecksumStatus {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum SeedingPolicy {
+    /// Automatically pause and mark Completed once all selected files are verified (default).
+    #[default]
+    PauseOnComplete,
+    /// Keep seeding indefinitely until manually paused or stopped.
+    KeepSeeding,
+    /// Seed until share ratio (`uploaded / downloaded`) reaches the target, then auto-pause.
+    SeedToRatio(f64),
+}
+
+impl SeedingPolicy {
+    pub fn label(&self) -> String {
+        match self {
+            Self::PauseOnComplete => "Pause on complete".to_string(),
+            Self::KeepSeeding => "Keep seeding".to_string(),
+            Self::SeedToRatio(ratio) => format!("Seed to ratio ({ratio:.2}x)"),
+        }
+    }
+
+    pub fn target_ratio(&self) -> Option<f64> {
+        match self {
+            Self::SeedToRatio(r) => Some(*r),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentFileInfo {
+    pub index: usize,
+    pub path: String,
+    pub length: u64,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default = "default_true")]
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TorrentInfo {
+    pub info_hash: String,
+    #[serde(default)]
+    pub upload_speed_bps: u64,
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub share_ratio: f64,
+    #[serde(default)]
+    pub peers_connected: u32,
+    #[serde(default)]
+    pub peers_total: u32,
+    #[serde(default)]
+    pub seeders: u32,
+    #[serde(default)]
+    pub total_pieces: u32,
+    #[serde(default)]
+    pub completed_pieces: u32,
+    #[serde(default)]
+    pub piece_length: u32,
+    #[serde(default)]
+    pub is_private: bool,
+    #[serde(default)]
+    pub metadata_resolved: bool,
+    #[serde(default)]
+    pub output_folder: Option<PathBuf>,
+    #[serde(default)]
+    pub selected_files: Option<Vec<usize>>,
+    #[serde(default)]
+    pub seeding_policy_override: Option<SeedingPolicy>,
+    #[serde(default)]
+    pub upload_speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub files: Vec<TorrentFileInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentProbe {
+    pub source: String,
+    pub info_hash: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub piece_length: u32,
+    pub total_pieces: u32,
+    pub is_private: bool,
+    pub trackers: Vec<String>,
+    pub files: Vec<TorrentFileInfo>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub url: String,
@@ -100,6 +199,12 @@ pub struct DownloadRequest {
     pub auto_start: bool,
     pub kind: Option<DownloadKind>,
     pub selected_variant: Option<String>,
+    #[serde(default)]
+    pub selected_files: Option<Vec<usize>>,
+    #[serde(default)]
+    pub seeding_policy: Option<SeedingPolicy>,
+    #[serde(default)]
+    pub upload_speed_limit_bps: Option<u64>,
 }
 
 fn default_max_connections() -> u8 {
@@ -123,6 +228,9 @@ impl DownloadRequest {
             auto_start: true,
             kind: None,
             selected_variant: None,
+            selected_files: None,
+            seeding_policy: None,
+            upload_speed_limit_bps: None,
         }
     }
 }
@@ -283,6 +391,8 @@ pub struct DownloadSnapshot {
     pub segments_done: Option<usize>,
     #[serde(default)]
     pub server_info: Option<ServerInfo>,
+    #[serde(default)]
+    pub torrent: Option<TorrentInfo>,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
 }
@@ -360,6 +470,18 @@ pub struct EngineSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub update_channel: UpdateChannel,
+    #[serde(default)]
+    pub torrent_seeding_policy: SeedingPolicy,
+    #[serde(default)]
+    pub torrent_download_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub torrent_upload_limit_bps: Option<u64>,
+    #[serde(default = "default_true")]
+    pub torrent_enable_dht: bool,
+    #[serde(default = "default_true")]
+    pub torrent_enable_utp: bool,
+    #[serde(default)]
+    pub torrent_listen_port: u16,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -394,6 +516,12 @@ impl Default for EngineSettings {
             auto_verify_checksum: true,
             auto_check_updates: true,
             update_channel: default_update_channel(),
+            torrent_seeding_policy: SeedingPolicy::PauseOnComplete,
+            torrent_download_limit_bps: None,
+            torrent_upload_limit_bps: None,
+            torrent_enable_dht: true,
+            torrent_enable_utp: true,
+            torrent_listen_port: 0,
         }
     }
 }

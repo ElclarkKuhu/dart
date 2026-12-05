@@ -1,10 +1,14 @@
 use anyhow::{Context, Result, bail};
-use dart_engine::{
-    DownloadManager, DownloadRequest, DownloadStatus, UpdateChannel, default_data_dir,
-};
 use clap::{Parser, Subcommand, ValueEnum};
+use dart_engine::{
+    DownloadKind, DownloadManager, DownloadRequest, DownloadSnapshot, DownloadStatus,
+    SeedingPolicy, TorrentProbe, UpdateChannel, default_data_dir, is_magnet_uri,
+    is_torrent_source,
+};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,8 +39,9 @@ impl From<CliUpdateChannel> for UpdateChannel {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Download a file or HLS/DASH stream using the Dart engine
+    /// Download a file, HLS/DASH stream, magnet URI, or .torrent file using the Dart engine
     Download {
+        /// HTTP/HTTPS URL, HLS/DASH stream URL, magnet:? URI, or local .torrent file path
         url: String,
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -48,6 +53,36 @@ enum Commands {
         filename: Option<String>,
         #[arg(long)]
         checksum: Option<String>,
+        /// Torrent upload speed limit in KB/s
+        #[arg(long)]
+        upload_limit_kbps: Option<u64>,
+        /// Inspect torrent metadata and list files without downloading
+        #[arg(long)]
+        list_files: bool,
+        /// Comma-separated 0-based file indices or ranges to download from a torrent (e.g. "0,2,4-6")
+        #[arg(long, value_name = "INDICES")]
+        files: Option<String>,
+        /// Torrent seeding policy after completion: --seed (keep), --seed=pause, --seed=keep, or --seed=ratio:<N>
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "keep",
+            value_name = "POLICY"
+        )]
+        seed: Option<String>,
+        /// Seed a torrent until this share ratio is reached (shorthand for --seed=ratio:<N>)
+        #[arg(long, value_name = "RATIO", conflicts_with = "seed")]
+        seed_ratio: Option<f64>,
+        /// Disable BitTorrent DHT for this download
+        #[arg(long)]
+        no_dht: bool,
+        /// Disable BitTorrent uTP for this download
+        #[arg(long)]
+        no_utp: bool,
+        /// BitTorrent listen port (0 = automatic)
+        #[arg(long)]
+        torrent_port: Option<u16>,
     },
     /// Benchmark Dart multi-socket work-stealing vs single-stream download
     Bench {
@@ -106,7 +141,33 @@ async fn main() -> Result<()> {
             limit_kbps,
             filename,
             checksum,
-        } => cmd_download(url, out, connections, limit_kbps, filename, checksum).await,
+            upload_limit_kbps,
+            list_files,
+            files,
+            seed,
+            seed_ratio,
+            no_dht,
+            no_utp,
+            torrent_port,
+        } => {
+            cmd_download(DownloadOpts {
+                url,
+                out,
+                connections,
+                limit_kbps,
+                filename,
+                checksum,
+                upload_limit_kbps,
+                list_files,
+                files,
+                seed,
+                seed_ratio,
+                no_dht,
+                no_utp,
+                torrent_port,
+            })
+            .await
+        }
         Commands::Bench {
             size_mb,
             per_conn_mbps,
@@ -125,54 +186,333 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn cmd_download(
+struct DownloadOpts {
     url: String,
     out: Option<PathBuf>,
     connections: u8,
     limit_kbps: Option<u64>,
     filename: Option<String>,
     checksum: Option<String>,
-) -> Result<()> {
-    let rt = tokio::runtime::Handle::current();
-    let temp_state = std::env::temp_dir().join(format!("dart-cli-{}", uuid::Uuid::new_v4()));
-    let mgr = DownloadManager::new_with_data_dir(rt, temp_state.clone());
+    upload_limit_kbps: Option<u64>,
+    list_files: bool,
+    files: Option<String>,
+    seed: Option<String>,
+    seed_ratio: Option<f64>,
+    no_dht: bool,
+    no_utp: bool,
+    torrent_port: Option<u16>,
+}
 
-    let save_dir = out.unwrap_or_else(|| mgr.settings().default_save_dir);
-    let mut req = DownloadRequest::new(url, save_dir);
-    req.max_connections = connections;
-    req.speed_limit_bps = limit_kbps.map(|k| k * 1024);
-    req.filename = filename;
-    req.expected_checksum = checksum;
+fn parse_file_indices(spec: &str) -> Result<Vec<usize>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("--files cannot be empty; provide 0-based indices like \"0,2,4-6\"");
+    }
+    let mut set = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            bail!("Empty entry in --files specification: \"{spec}\"");
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start: usize = start_s
+                .trim()
+                .parse()
+                .with_context(|| format!("Invalid range start \"{start_s}\" in --files"))?;
+            let end: usize = end_s
+                .trim()
+                .parse()
+                .with_context(|| format!("Invalid range end \"{end_s}\" in --files"))?;
+            if start > end {
+                bail!("Invalid file index range \"{token}\": start > end");
+            }
+            if end - start > 100_000 {
+                bail!("File index range \"{token}\" is too large");
+            }
+            for idx in start..=end {
+                set.insert(idx);
+            }
+        } else {
+            let idx: usize = token
+                .parse()
+                .with_context(|| format!("Invalid file index \"{token}\" in --files"))?;
+            set.insert(idx);
+        }
+    }
+    Ok(set.into_iter().collect())
+}
 
-    let id = mgr.add_download(req);
-    let start = Instant::now();
+fn parse_seeding_policy(
+    seed: Option<&str>,
+    seed_ratio: Option<f64>,
+) -> Result<Option<SeedingPolicy>> {
+    if let Some(ratio) = seed_ratio {
+        if !ratio.is_finite() || ratio <= 0.0 {
+            bail!("--seed-ratio must be a positive finite number");
+        }
+        return Ok(Some(SeedingPolicy::SeedToRatio(ratio)));
+    }
 
-    loop {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let Some(snap) = mgr.get_snapshot(id) else {
-            break;
-        };
-        let total_str = snap
-            .total_bytes
-            .map(fmt_bytes)
-            .unwrap_or_else(|| "?".to_string());
-        let pct = snap
-            .total_bytes
-            .filter(|&t| t > 0)
-            .map(|t| (snap.downloaded_bytes as f64 / t as f64) * 100.0)
-            .unwrap_or(0.0);
-        let mbps = (snap.instant_speed_bps as f64 * 8.0) / 1_000_000.0;
-        print!(
-            "\r[{:>6}] {:>5.1}% | {} / {} | {}/s ({:.1} Mbps) | {} conns    ",
+    let Some(raw) = seed else {
+        return Ok(None);
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "pause" | "off" | "none" | "false" => Ok(Some(SeedingPolicy::PauseOnComplete)),
+        "keep" | "forever" | "always" | "on" | "true" => Ok(Some(SeedingPolicy::KeepSeeding)),
+        _ => {
+            let num_str = lower.strip_prefix("ratio:").unwrap_or(&lower);
+            let ratio: f64 = num_str.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid --seed policy \"{raw}\". Use: pause, keep, or ratio:<N> (e.g. --seed=ratio:1.5)"
+                )
+            })?;
+            if !ratio.is_finite() || ratio <= 0.0 {
+                bail!("Seed ratio must be a positive finite number");
+            }
+            Ok(Some(SeedingPolicy::SeedToRatio(ratio)))
+        }
+    }
+}
+
+fn normalize_download_source(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Download URL or path cannot be empty");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_magnet_uri(trimmed)
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+    {
+        return Ok(trimmed.to_string());
+    }
+
+    let path = Path::new(trimmed);
+    if !path.exists() {
+        bail!("Local file not found: {trimmed}");
+    }
+    let abs = if path.is_relative() {
+        std::env::current_dir()?.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    Ok(abs.to_string_lossy().into_owned())
+}
+
+fn print_torrent_probe(probe: &TorrentProbe) {
+    println!("Name:       {}", probe.name);
+    println!("Infohash:   {}", probe.info_hash);
+    println!("Total size: {}", fmt_bytes(probe.total_bytes));
+    if probe.total_pieces > 0 {
+        println!(
+            "Pieces:     {} x {}",
+            probe.total_pieces,
+            fmt_bytes(probe.piece_length as u64)
+        );
+    }
+    println!("Private:    {}", if probe.is_private { "yes" } else { "no" });
+    if !probe.trackers.is_empty() {
+        println!("Trackers:   {}", probe.trackers.len());
+    }
+    println!("Files ({}):", probe.files.len());
+    for f in &probe.files {
+        println!("  [{:>3}] {:>10}  {}", f.index, fmt_bytes(f.length), f.path);
+    }
+    if probe.files.len() > 1 {
+        println!("\nTip: use --files 0,2 (or ranges like 0-3) to download specific files.");
+    }
+}
+
+fn format_progress_line(snap: &DownloadSnapshot) -> String {
+    let total_str = snap
+        .total_bytes
+        .map(fmt_bytes)
+        .unwrap_or_else(|| "?".to_string());
+    let pct = snap
+        .total_bytes
+        .filter(|&t| t > 0)
+        .map(|t| ((snap.downloaded_bytes as f64 / t as f64) * 100.0).min(100.0))
+        .unwrap_or(0.0);
+
+    if snap.kind == DownloadKind::Torrent || snap.torrent.is_some() {
+        if let Some(t) = snap.torrent.as_ref() {
+            if !t.metadata_resolved && snap.total_bytes.is_none() {
+                return format!(
+                    "[{:>11}] Fetching metadata... | peers {}/{} ({} seeds)",
+                    snap.status.label(),
+                    t.peers_connected,
+                    t.peers_total,
+                    t.seeders,
+                );
+            }
+            if snap.status == DownloadStatus::Seeding {
+                return format!(
+                    "[{:>11}] 100.0% | up {}/s | uploaded {} | ratio {:.2} | peers {}/{}",
+                    snap.status.label(),
+                    fmt_bytes(t.upload_speed_bps),
+                    fmt_bytes(t.uploaded_bytes),
+                    t.share_ratio,
+                    t.peers_connected,
+                    t.peers_total,
+                );
+            }
+            let pieces_part = if t.total_pieces > 0 {
+                format!(" | {}/{} pcs", t.completed_pieces, t.total_pieces)
+            } else {
+                String::new()
+            };
+            return format!(
+                "[{:>11}] {:>5.1}% | {} / {} | dn {}/s up {}/s | peers {}/{} ({} seeds) | ratio {:.2}{}",
+                snap.status.label(),
+                pct,
+                fmt_bytes(snap.downloaded_bytes),
+                total_str,
+                fmt_bytes(snap.instant_speed_bps),
+                fmt_bytes(t.upload_speed_bps),
+                t.peers_connected,
+                t.peers_total,
+                t.seeders,
+                t.share_ratio,
+                pieces_part,
+            );
+        }
+        return format!(
+            "[{:>11}] {:>5.1}% | {} / {} | dn {}/s | {} peers",
             snap.status.label(),
             pct,
             fmt_bytes(snap.downloaded_bytes),
             total_str,
             fmt_bytes(snap.instant_speed_bps),
-            mbps,
             snap.active_connections,
         );
-        use std::io::Write;
+    }
+
+    let mbps = (snap.instant_speed_bps as f64 * 8.0) / 1_000_000.0;
+    format!(
+        "[{:>6}] {:>5.1}% | {} / {} | {}/s ({:.1} Mbps) | {} conns",
+        snap.status.label(),
+        pct,
+        fmt_bytes(snap.downloaded_bytes),
+        total_str,
+        fmt_bytes(snap.instant_speed_bps),
+        mbps,
+        snap.active_connections,
+    )
+}
+
+async fn cmd_download(opts: DownloadOpts) -> Result<()> {
+    let selected_files = match opts.files.as_deref() {
+        Some(spec) => Some(parse_file_indices(spec)?),
+        None => None,
+    };
+    let seeding_policy = parse_seeding_policy(opts.seed.as_deref(), opts.seed_ratio)?;
+    let source = normalize_download_source(&opts.url)?;
+    let is_torrent = is_torrent_source(&source, None);
+
+    if opts.list_files && !is_torrent {
+        bail!("--list-files is only supported for magnet: URIs and .torrent files/URLs");
+    }
+
+    let rt = tokio::runtime::Handle::current();
+    let temp_state = std::env::temp_dir().join(format!("dart-cli-{}", uuid::Uuid::new_v4()));
+    let mgr = DownloadManager::new_with_data_dir(rt, temp_state.clone());
+
+    if opts.no_dht || opts.no_utp || opts.torrent_port.is_some() {
+        let mut settings = mgr.settings();
+        if opts.no_dht {
+            settings.torrent_enable_dht = false;
+        }
+        if opts.no_utp {
+            settings.torrent_enable_utp = false;
+        }
+        if let Some(port) = opts.torrent_port {
+            settings.torrent_listen_port = port;
+        }
+        mgr.update_settings(settings)?;
+    }
+
+    if opts.list_files {
+        if is_magnet_uri(&source) {
+            eprintln!("Resolving magnet metadata from peers/DHT...");
+        }
+        let probe_res = mgr.probe_torrent(&source, &HashMap::new()).await;
+        let _ = std::fs::remove_dir_all(&temp_state);
+        let probe = probe_res?;
+        print_torrent_probe(&probe);
+        return Ok(());
+    }
+
+    let save_dir = opts.out.unwrap_or_else(|| mgr.settings().default_save_dir);
+    let mut req = DownloadRequest::new(source, save_dir);
+    req.max_connections = opts.connections;
+    req.speed_limit_bps = opts.limit_kbps.map(|k| k.saturating_mul(1024));
+    req.upload_speed_limit_bps = opts.upload_limit_kbps.map(|k| k.saturating_mul(1024));
+    req.filename = opts.filename;
+    req.expected_checksum = opts.checksum;
+    req.selected_files = selected_files;
+    req.seeding_policy = seeding_policy;
+
+    let id = mgr.add_download(req);
+    let start = Instant::now();
+    let mut announced_seeding = false;
+    let mut last_line_len = 0usize;
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    loop {
+        let interrupted = tokio::select! {
+            _ = &mut ctrl_c => true,
+            _ = tokio::time::sleep(Duration::from_millis(80)) => false,
+        };
+
+        if interrupted {
+            if let Some(snap) = mgr.get_snapshot(id) {
+                if snap.status == DownloadStatus::Seeding {
+                    mgr.stop_seeding(id);
+                    println!();
+                    println!("Stopped seeding -> {}", snap.save_path.display());
+                    if let Some(t) = snap.torrent.as_ref() {
+                        println!(
+                            "Torrent: {} | Uploaded: {} | Ratio: {:.2}",
+                            t.info_hash,
+                            fmt_bytes(t.uploaded_bytes),
+                            t.share_ratio
+                        );
+                    }
+                } else {
+                    mgr.cancel(id);
+                    println!("\nCancelled by user.");
+                }
+            } else {
+                println!("\nInterrupted.");
+            }
+            break;
+        }
+
+        let Some(snap) = mgr.get_snapshot(id) else {
+            break;
+        };
+
+        if snap.status == DownloadStatus::Seeding && !announced_seeding {
+            announced_seeding = true;
+            println!(
+                "\nDownload complete in {:.2}s -> {}",
+                start.elapsed().as_secs_f64(),
+                snap.save_path.display()
+            );
+            let policy_label = seeding_policy
+                .map(|p| p.label())
+                .unwrap_or_else(|| mgr.settings().torrent_seeding_policy.label());
+            println!("Seeding ({policy_label}) — press Ctrl+C to stop...");
+            last_line_len = 0;
+        }
+
+        let line = format_progress_line(&snap);
+        let pad = last_line_len.saturating_sub(line.len());
+        last_line_len = line.len();
+        print!("\r{line}{}", " ".repeat(pad));
         let _ = std::io::stdout().flush();
 
         match snap.status {
@@ -182,6 +522,15 @@ async fn cmd_download(
                     start.elapsed().as_secs_f64(),
                     snap.save_path.display()
                 );
+                if let Some(t) = snap.torrent.as_ref() {
+                    println!(
+                        "Torrent: {} | Uploaded: {} | Ratio: {:.2} | Files: {}",
+                        t.info_hash,
+                        fmt_bytes(t.uploaded_bytes),
+                        t.share_ratio,
+                        t.files.len()
+                    );
+                }
                 if let Some(summary) = snap.server_info.as_ref().and_then(|s| s.summary()) {
                     println!("Server: {summary}");
                 }
@@ -520,7 +869,6 @@ async fn cmd_update(
         UpdateCheckResult, check_for_updates, current_build_summary, current_install_dir,
         download_and_stage_update, is_dev_build, launch_update_helper,
     };
-    use std::io::Write;
 
     let target_dir = match install_dir {
         Some(d) => d,
@@ -608,5 +956,231 @@ fn fmt_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{val:.2} {}", UNITS[idx])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_file_indices_and_ranges() {
+        assert_eq!(parse_file_indices("0,2,4-6,2").unwrap(), vec![0, 2, 4, 5, 6]);
+        assert_eq!(parse_file_indices(" 3 ").unwrap(), vec![3]);
+        assert!(parse_file_indices("").is_err());
+        assert!(parse_file_indices("5-2").is_err());
+        assert!(parse_file_indices("0,,2").is_err());
+        assert!(parse_file_indices("abc").is_err());
+    }
+
+    #[test]
+    fn parses_seeding_policies() {
+        assert_eq!(parse_seeding_policy(None, None).unwrap(), None);
+        assert_eq!(
+            parse_seeding_policy(Some("pause"), None).unwrap(),
+            Some(SeedingPolicy::PauseOnComplete)
+        );
+        assert_eq!(
+            parse_seeding_policy(Some("keep"), None).unwrap(),
+            Some(SeedingPolicy::KeepSeeding)
+        );
+        assert_eq!(
+            parse_seeding_policy(Some("ratio:1.5"), None).unwrap(),
+            Some(SeedingPolicy::SeedToRatio(1.5))
+        );
+        assert_eq!(
+            parse_seeding_policy(Some("2.0"), None).unwrap(),
+            Some(SeedingPolicy::SeedToRatio(2.0))
+        );
+        assert_eq!(
+            parse_seeding_policy(None, Some(1.25)).unwrap(),
+            Some(SeedingPolicy::SeedToRatio(1.25))
+        );
+        assert!(parse_seeding_policy(Some("ratio:0"), None).is_err());
+        assert!(parse_seeding_policy(None, Some(-1.0)).is_err());
+        assert!(parse_seeding_policy(Some("bogus"), None).is_err());
+    }
+
+    #[test]
+    fn normalizes_magnet_http_and_local_sources() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(normalize_download_source(magnet).unwrap(), magnet);
+        let url = "https://example.com/ubuntu.iso.torrent";
+        assert_eq!(normalize_download_source(url).unwrap(), url);
+
+        let missing = std::env::temp_dir().join(format!("does-not-exist-{}.torrent", uuid::Uuid::new_v4()));
+        assert!(normalize_download_source(&missing.to_string_lossy()).is_err());
+
+        let existing = std::env::temp_dir().join(format!("dart-cli-test-{}.torrent", uuid::Uuid::new_v4()));
+        std::fs::write(&existing, b"d4:infod4:name4:testee").unwrap();
+        let norm = normalize_download_source(&existing.to_string_lossy()).unwrap();
+        assert_eq!(PathBuf::from(norm), existing);
+        let _ = std::fs::remove_file(&existing);
+    }
+
+    #[test]
+    fn parses_cli_torrent_flags() {
+        let cli = Cli::try_parse_from([
+            "dart-cli",
+            "download",
+            "--seed",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "--files",
+            "0,2-3",
+            "--upload-limit-kbps",
+            "512",
+            "--no-dht",
+            "--no-utp",
+            "--torrent-port",
+            "6881",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Download {
+                url,
+                files,
+                seed,
+                seed_ratio,
+                upload_limit_kbps,
+                no_dht,
+                no_utp,
+                torrent_port,
+                list_files,
+                ..
+            } => {
+                assert!(url.starts_with("magnet:?"));
+                assert_eq!(files.as_deref(), Some("0,2-3"));
+                assert_eq!(seed.as_deref(), Some("keep"));
+                assert_eq!(seed_ratio, None);
+                assert_eq!(upload_limit_kbps, Some(512));
+                assert!(no_dht);
+                assert!(no_utp);
+                assert_eq!(torrent_port, Some(6881));
+                assert!(!list_files);
+            }
+            _ => panic!("expected Download subcommand"),
+        }
+
+        let cli_ratio = Cli::try_parse_from([
+            "dart-cli",
+            "download",
+            "https://example.com/a.torrent",
+            "--seed=ratio:2.0",
+            "--list-files",
+        ])
+        .unwrap();
+        match cli_ratio.command {
+            Commands::Download {
+                seed, list_files, ..
+            } => {
+                assert_eq!(seed.as_deref(), Some("ratio:2.0"));
+                assert!(list_files);
+            }
+            _ => panic!("expected Download subcommand"),
+        }
+
+        let cli_seed_ratio = Cli::try_parse_from([
+            "dart-cli",
+            "download",
+            "https://example.com/a.torrent",
+            "--seed-ratio",
+            "1.5",
+        ])
+        .unwrap();
+        match cli_seed_ratio.command {
+            Commands::Download {
+                seed, seed_ratio, ..
+            } => {
+                assert_eq!(seed, None);
+                assert_eq!(seed_ratio, Some(1.5));
+            }
+            _ => panic!("expected Download subcommand"),
+        }
+    }
+
+    #[tokio::test]
+    async fn formats_torrent_and_http_progress_lines() {
+        use dart_engine::TorrentInfo;
+
+        let rt = tokio::runtime::Handle::current();
+        let state_dir =
+            std::env::temp_dir().join(format!("dart-cli-fmt-{}", uuid::Uuid::new_v4()));
+        let mgr = DownloadManager::new_with_data_dir(rt, state_dir.clone());
+
+        let mut req = DownloadRequest::new(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu",
+            state_dir.clone(),
+        );
+        req.auto_start = false;
+        let id = mgr.add_download(req);
+        let mut snap = mgr.get_snapshot(id).expect("torrent snapshot");
+        assert_eq!(snap.kind, DownloadKind::Torrent);
+
+        // 1. Metadata fetching state
+        snap.status = DownloadStatus::Probing;
+        snap.total_bytes = None;
+        snap.torrent = Some(TorrentInfo {
+            peers_connected: 4,
+            peers_total: 12,
+            seeders: 3,
+            metadata_resolved: false,
+            ..Default::default()
+        });
+        let meta_line = format_progress_line(&snap);
+        assert!(meta_line.contains("Fetching metadata"));
+        assert!(meta_line.contains("peers 4/12 (3 seeds)"));
+
+        // 2. Active downloading state
+        snap.status = DownloadStatus::Downloading;
+        snap.total_bytes = Some(1024 * 1024);
+        snap.downloaded_bytes = 512 * 1024;
+        snap.instant_speed_bps = 256 * 1024;
+        snap.torrent = Some(TorrentInfo {
+            info_hash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            upload_speed_bps: 64 * 1024,
+            uploaded_bytes: 128 * 1024,
+            share_ratio: 0.25,
+            peers_connected: 8,
+            peers_total: 20,
+            seeders: 5,
+            total_pieces: 16,
+            completed_pieces: 8,
+            metadata_resolved: true,
+            ..Default::default()
+        });
+        let dl_line = format_progress_line(&snap);
+        assert!(dl_line.contains("50.0%"));
+        assert!(dl_line.contains("dn 256.00 KB/s"));
+        assert!(dl_line.contains("up 64.00 KB/s"));
+        assert!(dl_line.contains("peers 8/20 (5 seeds)"));
+        assert!(dl_line.contains("ratio 0.25"));
+        assert!(dl_line.contains("8/16 pcs"));
+
+        // 3. Seeding state
+        snap.status = DownloadStatus::Seeding;
+        snap.downloaded_bytes = 1024 * 1024;
+        if let Some(t) = snap.torrent.as_mut() {
+            t.share_ratio = 1.50;
+            t.uploaded_bytes = 1536 * 1024;
+        }
+        let seed_line = format_progress_line(&snap);
+        assert!(seed_line.contains("Seeding"));
+        assert!(seed_line.contains("ratio 1.50"));
+        assert!(seed_line.contains("uploaded 1.50 MB"));
+
+        // 4. HTTP download formatting unchanged
+        let mut http_req = DownloadRequest::new("https://example.com/file.bin", state_dir.clone());
+        http_req.auto_start = false;
+        let http_id = mgr.add_download(http_req);
+        let mut http_snap = mgr.get_snapshot(http_id).expect("http snapshot");
+        http_snap.status = DownloadStatus::Downloading;
+        http_snap.total_bytes = Some(1000);
+        http_snap.downloaded_bytes = 500;
+        http_snap.active_connections = 4;
+        let http_line = format_progress_line(&http_snap);
+        assert!(http_line.contains("50.0%"));
+        assert!(http_line.contains("4 conns"));
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

@@ -31,6 +31,10 @@
       <input type="checkbox" id="opt-intercept" />
     </div>
     <div class="row">
+      <label for="opt-torrents">Intercept .torrent &amp; magnet links</label>
+      <input type="checkbox" id="opt-torrents" />
+    </div>
+    <div class="row">
       <label for="opt-sniff">Sniff HLS / DASH / Video streams</label>
       <input type="checkbox" id="opt-sniff" />
     </div>
@@ -41,9 +45,9 @@
   </section>
 
   <section class="card">
-    <div class="sec-title">Quick Send URL</div>
+    <div class="sec-title">Quick Send URL / Magnet</div>
     <div class="url-box">
-      <input type="url" id="manual-url" placeholder="https://example.com/file.zip" />
+      <input type="text" id="manual-url" placeholder="https://... or magnet:?xt=..." />
       <button id="send-url-btn" class="primary">Download</button>
     </div>
   </section>

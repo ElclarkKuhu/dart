@@ -49,6 +49,18 @@ fn main() {
     let ipc_bridge = ipc::IpcBridge::new();
     let updater = AppUpdater::new();
 
+    for arg in args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if dart_engine::is_torrent_source(trimmed, None) {
+            ipc_bridge.push(ipc::IpcCommand::AddDownload {
+                url: trimmed.to_string(),
+                filename: None,
+                headers: std::collections::HashMap::new(),
+                kind: dart_engine::DownloadKind::Torrent,
+            });
+        }
+    }
+
     {
         let data_dir = manager.data_dir().clone();
         let bridge = Arc::clone(&ipc_bridge);

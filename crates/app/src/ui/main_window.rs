@@ -5,14 +5,16 @@ use crate::platform::{
 use crate::ui::add_window::open_add_window;
 use crate::ui::canvas_widgets::{segment_map_bar, speed_sparkline};
 use crate::ui::format::{
-    format_bitrate, format_bytes, format_eta, format_percent, format_speed, format_speed_dual,
+    format_bitrate, format_bytes, format_eta, format_percent, format_ratio, format_speed,
+    format_speed_dual,
 };
 use crate::ui::icons::{
     ICON_ACTIVITY, ICON_CHECK, ICON_CHECK_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
     ICON_CIRCLE_CHECK, ICON_CLOCK, ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_DOWNLOAD,
-    ICON_EXTERNAL_LINK, ICON_FILM, ICON_FOLDER_OPEN, ICON_INBOX, ICON_LINK, ICON_PANEL_BOTTOM,
-    ICON_PANEL_BOTTOM_OPEN, ICON_PAUSE, ICON_PLAY, ICON_PLUS, ICON_ROTATE_CW, ICON_SEARCH,
-    ICON_SETTINGS, ICON_SHIELD_CHECK, ICON_TRIANGLE_ALERT, btn_icon, file_type_icon, ui_icon,
+    ICON_EXTERNAL_LINK, ICON_FILM, ICON_FOLDER_OPEN, ICON_GLOBE, ICON_INBOX, ICON_LINK,
+    ICON_PANEL_BOTTOM, ICON_PANEL_BOTTOM_OPEN, ICON_PAUSE, ICON_PLAY, ICON_PLUS, ICON_ROTATE_CW,
+    ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD_CHECK, ICON_TRIANGLE_ALERT, btn_icon, file_type_icon,
+    ui_icon,
 };
 use crate::ui::progress_dialog::open_progress_dialog;
 use crate::ui::settings_window::{SettingsSection, open_settings_window};
@@ -20,7 +22,7 @@ use crate::ui::theme::hex;
 use crate::updater_state::{AppUpdater, UiUpdateStatus};
 use dart_engine::{
     ChecksumStatus, DownloadId, DownloadKind, DownloadManager, DownloadRequest, DownloadSnapshot,
-    DownloadStatus, WorkerState, free_disk_space_bytes,
+    DownloadStatus, SeedingPolicy, WorkerState, free_disk_space_bytes,
 };
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -41,6 +43,7 @@ pub enum SidebarFilter {
     Queued,
     Completed,
     Streams,
+    Torrents,
     Failed,
 }
 
@@ -52,6 +55,7 @@ impl SidebarFilter {
             Self::Queued => "Queued",
             Self::Completed => "Completed",
             Self::Streams => "Streams",
+            Self::Torrents => "Torrents",
             Self::Failed => "Failed",
         }
     }
@@ -63,6 +67,7 @@ impl SidebarFilter {
             Self::Queued => ICON_CLOCK,
             Self::Completed => ICON_CIRCLE_CHECK,
             Self::Streams => ICON_FILM,
+            Self::Torrents => ICON_GLOBE,
             Self::Failed => ICON_TRIANGLE_ALERT,
         }
     }
@@ -74,6 +79,7 @@ impl SidebarFilter {
             Self::Queued => s.status == DownloadStatus::Queued,
             Self::Completed => s.status == DownloadStatus::Completed,
             Self::Streams => matches!(s.kind, DownloadKind::Hls | DownloadKind::Dash),
+            Self::Torrents => s.kind == DownloadKind::Torrent,
             Self::Failed => matches!(s.status, DownloadStatus::Failed(_)),
         }
     }
@@ -94,6 +100,7 @@ enum SortCol {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DetailsTab {
     General,
+    Files,
     Connections,
     Tools,
 }
@@ -104,6 +111,7 @@ struct DisplayTelemetry {
     downloaded: u64,
     total: Option<u64>,
     speed_bps: u64,
+    upload_speed_bps: u64,
     avg_speed_bps: u64,
     eta_secs: Option<u64>,
     worker_speeds: Vec<(u32, u64)>,
@@ -116,6 +124,11 @@ impl DisplayTelemetry {
             downloaded: s.downloaded_bytes,
             total: s.total_bytes,
             speed_bps: s.instant_speed_bps,
+            upload_speed_bps: s
+                .torrent
+                .as_ref()
+                .map(|t| t.upload_speed_bps)
+                .unwrap_or(0),
             avg_speed_bps: s.avg_speed_bps,
             eta_secs: s.eta_secs,
             worker_speeds: s.workers.iter().map(|w| (w.id, w.speed_bps)).collect(),
@@ -144,6 +157,7 @@ pub struct MainWindow {
     snapshots: Vec<DownloadSnapshot>,
     display_stats: HashMap<DownloadId, DisplayTelemetry>,
     cached_total_speed: u64,
+    cached_total_upload_speed: u64,
     global_speed_history: VecDeque<u64>,
     free_disk_bytes: Option<u64>,
     last_disk_dir: PathBuf,
@@ -252,6 +266,7 @@ impl MainWindow {
             snapshots,
             display_stats,
             cached_total_speed: 0,
+            cached_total_upload_speed: 0,
             global_speed_history: VecDeque::from(vec![0u64; 60]),
             free_disk_bytes,
             last_disk_dir: settings.default_save_dir,
@@ -353,6 +368,9 @@ impl MainWindow {
             }
             if update_speeds || status_changed {
                 entry.speed_bps = smooth_speed(entry.speed_bps, s.instant_speed_bps, status_changed);
+                let raw_up = s.torrent.as_ref().map(|t| t.upload_speed_bps).unwrap_or(0);
+                entry.upload_speed_bps =
+                    smooth_speed(entry.upload_speed_bps, raw_up, status_changed);
                 entry.avg_speed_bps = s.avg_speed_bps;
                 entry.worker_speeds = s
                     .workers
@@ -379,6 +397,18 @@ impl MainWindow {
         if update_speeds {
             let raw_total = self.manager.aggregate_stats().0;
             self.cached_total_speed = smooth_speed(self.cached_total_speed, raw_total, len_or_status_changed);
+            let raw_upload: u64 = self
+                .snapshots
+                .iter()
+                .filter(|s| s.status.is_active())
+                .filter_map(|s| s.torrent.as_ref())
+                .map(|t| t.upload_speed_bps)
+                .sum();
+            self.cached_total_upload_speed = smooth_speed(
+                self.cached_total_upload_speed,
+                raw_upload,
+                len_or_status_changed,
+            );
             if self.global_speed_history.len() >= 60 {
                 self.global_speed_history.pop_front();
             }
@@ -647,6 +677,7 @@ impl Render for MainWindow {
             self.snapshots.len(),
             active_cnt,
             total_speed,
+            self.cached_total_upload_speed,
             global_cap,
             cx,
         );
@@ -702,7 +733,7 @@ impl Render for MainWindow {
                                                                 .child(if has_any {
                                                                     "Clear the search filter or select another category."
                                                                 } else {
-                                                                    "Click Add URL to start a download."
+                                                                    "Click Add Download to start an HTTP, stream, or torrent download."
                                                                 }),
                                                         ),
                                                 )
@@ -749,7 +780,7 @@ impl MainWindow {
                             .primary()
                             .small()
                             .icon(btn_icon(ICON_PLUS))
-                            .label("Add URL")
+                            .label("Add Download")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mgr = Arc::clone(&this.manager);
                                 let rt = this.rt.clone();
@@ -923,6 +954,7 @@ impl MainWindow {
             SidebarFilter::Queued,
             SidebarFilter::Completed,
             SidebarFilter::Streams,
+            SidebarFilter::Torrents,
             SidebarFilter::Failed,
         ];
 
@@ -1089,7 +1121,7 @@ impl MainWindow {
             .child(div().w(px(164.0)).h_full().child(col_hdr("hdr-prog", SortCol::Progress, "Progress", false)))
             .child(div().w(px(96.0)).h_full().child(col_hdr("hdr-speed", SortCol::Speed, "Speed", true)))
             .child(div().w(px(62.0)).h_full().child(col_hdr("hdr-eta", SortCol::Eta, "ETA", true)))
-            .child(div().w(px(46.0)).h_full().child(col_hdr("hdr-conns", SortCol::Conns, "Conns", true)))
+            .child(div().w(px(56.0)).h_full().child(col_hdr("hdr-conns", SortCol::Conns, "Conns", true)))
             .child(div().w(px(86.0)).h_full().child(col_hdr("hdr-status", SortCol::Status, "Status", false)))
             .child(div().w(px(78.0)))
             .into_any_element()
@@ -1108,6 +1140,8 @@ impl MainWindow {
         let is_selected = self.selected_id == Some(id);
         let is_active = snap.status.is_active();
         let is_completed = snap.status == DownloadStatus::Completed;
+        let is_seeding = snap.status == DownloadStatus::Seeding;
+        let is_done_or_seeding = is_completed || is_seeding;
         let is_failed = matches!(snap.status, DownloadStatus::Failed(_));
 
         let row_bg = if is_selected {
@@ -1120,42 +1154,87 @@ impl MainWindow {
 
         let status_color = match &snap.status {
             DownloadStatus::Completed => hex(0x2EA067),
+            DownloadStatus::Seeding => hex(0x1EA896),
             DownloadStatus::Failed(_) => hex(0xDC4C46),
             DownloadStatus::Paused => hex(0xD9822B),
             _ => theme.primary,
         };
+        let torrent_accent = hex(0x1EA896);
 
         let (ft_icon, ft_col) = file_type_icon(&snap.filename, snap.kind);
-        let pct = if is_completed {
+        let pct = if is_done_or_seeding {
             100.0
         } else {
             format_percent(disp.downloaded, disp.total)
         };
 
         let size_str = match disp.total {
-            Some(tot) if is_completed => format_bytes(tot),
+            Some(tot) if is_done_or_seeding => format_bytes(tot),
             Some(tot) => format!("{} / {}", format_bytes(disp.downloaded), format_bytes(tot)),
             None => format_bytes(disp.downloaded),
         };
         let speed_cell: AnyElement = if is_active {
-            v_flex()
-                .w(px(96.0))
-                .items_end()
-                .justify_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_family("Consolas")
-                        .child(format_speed(disp.speed_bps)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_family("Consolas")
-                        .text_color(theme.muted_foreground)
-                        .child(format_bitrate(disp.speed_bps)),
-                )
-                .into_any_element()
+            if let Some(ref t) = snap.torrent {
+                if is_seeding {
+                    v_flex()
+                        .w(px(96.0))
+                        .items_end()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("Consolas")
+                                .text_color(torrent_accent)
+                                .child(format!("↑ {}", format_speed(disp.upload_speed_bps))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("Consolas")
+                                .text_color(theme.muted_foreground)
+                                .child(format!("R {}", format_ratio(t.share_ratio))),
+                        )
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .w(px(96.0))
+                        .items_end()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("Consolas")
+                                .child(format!("↓ {}", format_speed(disp.speed_bps))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("Consolas")
+                                .text_color(theme.muted_foreground)
+                                .child(format!("↑ {}", format_speed(disp.upload_speed_bps))),
+                        )
+                        .into_any_element()
+                }
+            } else {
+                v_flex()
+                    .w(px(96.0))
+                    .items_end()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("Consolas")
+                            .child(format_speed(disp.speed_bps)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("Consolas")
+                            .text_color(theme.muted_foreground)
+                            .child(format_bitrate(disp.speed_bps)),
+                    )
+                    .into_any_element()
+            }
         } else {
             div()
                 .w(px(96.0))
@@ -1165,19 +1244,28 @@ impl MainWindow {
                 .child("—")
                 .into_any_element()
         };
-        let eta_str = if is_active {
+        let eta_str = if is_seeding {
+            "Seed".to_string()
+        } else if is_active {
             format_eta(disp.eta_secs)
         } else {
             "—".to_string()
         };
-        let conns_str = if is_active && snap.active_connections > 0 {
+        let conns_str = if let Some(ref t) = snap.torrent {
+            if is_active && (t.peers_connected > 0 || t.seeders > 0) {
+                format!("{}/{}", t.peers_connected, t.seeders)
+            } else {
+                "—".to_string()
+            }
+        } else if is_active && snap.active_connections > 0 {
             snap.active_connections.to_string()
         } else {
             "—".to_string()
         };
         let kind_tag = match snap.kind {
-            DownloadKind::Hls => Some("HLS"),
-            DownloadKind::Dash => Some("DASH"),
+            DownloadKind::Torrent => Some(("TORRENT", true)),
+            DownloadKind::Hls => Some(("HLS", false)),
+            DownloadKind::Dash => Some(("DASH", false)),
             DownloadKind::Http => None,
         };
         let save_path = snap.save_path.clone();
@@ -1223,13 +1311,26 @@ impl MainWindow {
                                     .truncate()
                                     .child(snap.filename.clone()),
                             )
-                            .when_some(kind_tag, |r, tag| {
+                            .when_some(kind_tag, |r, (tag, is_torrent_tag)| {
                                 r.child(
                                     div()
-                                        .px_1()
+                                        .px_1p5()
                                         .rounded_sm()
-                                        .bg(theme.muted)
-                                        .text_color(theme.muted_foreground)
+                                        .bg(if is_torrent_tag {
+                                            torrent_accent.opacity(0.16)
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .when(is_torrent_tag, |b| {
+                                            b.border_1()
+                                                .border_color(torrent_accent.opacity(0.35))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                        })
+                                        .text_color(if is_torrent_tag {
+                                            torrent_accent
+                                        } else {
+                                            theme.muted_foreground
+                                        })
                                         .text_xs()
                                         .child(tag),
                                 )
@@ -1297,7 +1398,7 @@ impl MainWindow {
                     // Connections column
                     .child(
                         div()
-                            .w(px(46.0))
+                            .w(px(56.0))
                             .text_xs()
                             .font_family("Consolas")
                             .text_color(theme.muted_foreground)
@@ -1342,7 +1443,19 @@ impl MainWindow {
                             .justify_end()
                             .items_center()
                             .gap_0p5()
-                            .when(!is_completed, |row| {
+                            .when(is_seeding, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!("rs-{id}")))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(btn_icon(ICON_PAUSE))
+                                        .tooltip("Stop Seeding")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.manager.stop_seeding(id);
+                                        })),
+                                )
+                            })
+                            .when(!is_completed && !is_seeding, |row| {
                                 row.child(if is_active {
                                     Button::new(SharedString::from(format!("rp-{id}")))
                                         .ghost()
@@ -1423,8 +1536,11 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = snap.id;
+        let is_torrent = snap.kind == DownloadKind::Torrent;
         let is_active = snap.status.is_active();
         let is_completed = snap.status == DownloadStatus::Completed;
+        let is_seeding = snap.status == DownloadStatus::Seeding;
+        let is_done_or_seeding = is_completed || is_seeding;
         let save_path = snap.save_path.clone();
         let save_path_for_del = snap.save_path.clone();
         let filename_for_del = snap.filename.clone();
@@ -1433,9 +1549,16 @@ impl MainWindow {
         let copied_now = self.copied_url_id.is_some_and(|(cid, _)| cid == id);
         let confirm_delete_pref = self.manager.settings().confirm_delete_file;
         let worker_count = snap.workers.len();
+        let torrent_files_count = snap.torrent.as_ref().map(|t| t.files.len()).unwrap_or(0);
+        let torrent_peers_count = snap.torrent.as_ref().map(|t| t.peers_connected).unwrap_or(0);
+        let effective_tab = if !is_torrent && self.details_tab == DetailsTab::Files {
+            DetailsTab::General
+        } else {
+            self.details_tab
+        };
 
         let tab_btn = |tab: DetailsTab, label: String| {
-            let active = self.details_tab == tab;
+            let active = effective_tab == tab;
             let fg = cx.theme().foreground;
             v_flex()
                 .id(SharedString::from(format!("dtab-{:?}", tab)))
@@ -1471,94 +1594,344 @@ impl MainWindow {
                 )
         };
 
-        let body: AnyElement = match self.details_tab {
+        let body: AnyElement = match effective_tab {
             DetailsTab::General => {
                 let pct = format_percent(disp.downloaded, disp.total);
                 let total_str = disp
                     .total
                     .map(format_bytes)
                     .unwrap_or_else(|| "Unknown".to_string());
-                let cs_label = match &snap.checksum_result {
-                    Some(ChecksumStatus::Verifying) => "Verifying...".to_string(),
-                    Some(ChecksumStatus::Verified { algorithm, .. }) => {
-                        format!("{algorithm} Verified")
-                    }
-                    Some(ChecksumStatus::Mismatch { algorithm, .. }) => {
-                        format!("{algorithm} Mismatch")
-                    }
-                    Some(ChecksumStatus::Error(e)) => format!("Error: {e}"),
-                    None => snap
-                        .expected_checksum
-                        .as_deref()
-                        .map(|_| "Pending".to_string())
-                        .unwrap_or_else(|| "—".to_string()),
-                };
                 let status_text = match &snap.status {
                     DownloadStatus::Failed(err) => format!("Failed: {err}"),
                     other => other.label().to_string(),
                 };
-                let server_summary = snap
-                    .server_info
-                    .as_ref()
-                    .and_then(|s| s.summary())
-                    .unwrap_or_else(|| "—".to_string());
 
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .px_4()
-                    .py_2()
-                    .gap_2()
-                    .child(segment_map_bar(&snap, px(8.0), dark))
-                    .child(
+                if let Some(ref t) = snap.torrent {
+                    let hash_str = if t.info_hash.is_empty() {
+                        "Pending metadata".to_string()
+                    } else if t.is_private {
+                        format!("{} (Private)", t.info_hash)
+                    } else {
+                        t.info_hash.clone()
+                    };
+                    let pieces_str = if t.total_pieces > 0 {
+                        format!(
+                            "{} / {} ({})",
+                            t.completed_pieces,
+                            t.total_pieces,
+                            format_bytes(t.piece_length as u64)
+                        )
+                    } else {
+                        "Pending metadata".to_string()
+                    };
+
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .px_4()
+                        .py_2()
+                        .gap_2()
+                        .child(segment_map_bar(&snap, px(8.0), dark))
+                        .child(
+                            h_flex()
+                                .gap_6()
+                                .items_start()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(kv_row("Source", snap.url.clone(), muted))
+                                        .child(kv_row(
+                                            "Save Path",
+                                            snap.save_path.display().to_string(),
+                                            muted,
+                                        ))
+                                        .child(kv_row("Status", status_text, muted))
+                                        .child(kv_row("Info Hash", hash_str, muted)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w(px(330.0))
+                                        .gap_1()
+                                        .child(kv_row(
+                                            "Transferred",
+                                            format!(
+                                                "{} / {} ({:.1}%)",
+                                                format_bytes(disp.downloaded),
+                                                total_str,
+                                                if is_done_or_seeding { 100.0 } else { pct }
+                                            ),
+                                            muted,
+                                        ))
+                                        .child(kv_row(
+                                            "Upload",
+                                            format!(
+                                                "↑ {} • {} • Ratio {}",
+                                                format_speed(disp.upload_speed_bps),
+                                                format_bytes(t.uploaded_bytes),
+                                                format_ratio(t.share_ratio)
+                                            ),
+                                            muted,
+                                        ))
+                                        .child(kv_row(
+                                            "Peers",
+                                            format!(
+                                                "{} connected ({} total) • {} seeders",
+                                                t.peers_connected, t.peers_total, t.seeders
+                                            ),
+                                            muted,
+                                        ))
+                                        .child(kv_row("Pieces", pieces_str, muted)),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    let cs_label = match &snap.checksum_result {
+                        Some(ChecksumStatus::Verifying) => "Verifying...".to_string(),
+                        Some(ChecksumStatus::Verified { algorithm, .. }) => {
+                            format!("{algorithm} Verified")
+                        }
+                        Some(ChecksumStatus::Mismatch { algorithm, .. }) => {
+                            format!("{algorithm} Mismatch")
+                        }
+                        Some(ChecksumStatus::Error(e)) => format!("Error: {e}"),
+                        None => snap
+                            .expected_checksum
+                            .as_deref()
+                            .map(|_| "Pending".to_string())
+                            .unwrap_or_else(|| "—".to_string()),
+                    };
+                    let server_summary = snap
+                        .server_info
+                        .as_ref()
+                        .and_then(|s| s.summary())
+                        .unwrap_or_else(|| "—".to_string());
+
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .px_4()
+                        .py_2()
+                        .gap_2()
+                        .child(segment_map_bar(&snap, px(8.0), dark))
+                        .child(
+                            h_flex()
+                                .gap_6()
+                                .items_start()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(kv_row("URL", snap.url.clone(), muted))
+                                        .child(kv_row(
+                                            "Save Path",
+                                            snap.save_path.display().to_string(),
+                                            muted,
+                                        ))
+                                        .child(kv_row("Status", status_text, muted))
+                                        .child(kv_row("Server", server_summary, muted)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w(px(295.0))
+                                        .gap_1()
+                                        .child(kv_row(
+                                            "Transferred",
+                                            format!(
+                                                "{} / {} ({:.1}%)",
+                                                format_bytes(disp.downloaded),
+                                                total_str,
+                                                if is_completed { 100.0 } else { pct }
+                                            ),
+                                            muted,
+                                        ))
+                                        .child(kv_row(
+                                            "Average",
+                                            format_speed_dual(disp.avg_speed_bps),
+                                            muted,
+                                        ))
+                                        .child(kv_row(
+                                            "Connections",
+                                            format!(
+                                                "{} active / {} max  ({})",
+                                                snap.active_connections,
+                                                snap.max_connections,
+                                                if snap.resumable { "Resumable" } else { "Single" }
+                                            ),
+                                            muted,
+                                        ))
+                                        .child(kv_row("Checksum", cs_label, muted)),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            }
+
+            DetailsTab::Files => {
+                let track_bg = if dark { hex(0x2D313A) } else { hex(0xDCE1EA) };
+                let fg = cx.theme().foreground;
+                let primary_fg = cx.theme().primary_foreground;
+                let files = snap
+                    .torrent
+                    .as_ref()
+                    .map(|t| t.files.clone())
+                    .unwrap_or_default();
+                let multi_file = files.len() > 1;
+                let selected_indices: Vec<usize> = files
+                    .iter()
+                    .filter(|f| f.selected)
+                    .map(|f| f.index)
+                    .collect();
+
+                let rows: Vec<_> = files
+                    .iter()
+                    .map(|f| {
+                        let file_idx = f.index;
+                        let checked = f.selected;
+                        let fpct = if f.length > 0 {
+                            format_percent(f.downloaded_bytes, Some(f.length))
+                        } else if checked {
+                            100.0
+                        } else {
+                            0.0
+                        };
+                        let bar_col = if !checked {
+                            muted.opacity(0.4)
+                        } else if fpct >= 99.95 {
+                            hex(0x2EA067)
+                        } else {
+                            primary
+                        };
+                        let sel_snap = selected_indices.clone();
+
                         h_flex()
-                            .gap_6()
-                            .items_start()
+                            .id(SharedString::from(format!("insp-tf-{file_idx}")))
+                            .px_2()
+                            .py_0p5()
+                            .text_xs()
+                            .items_center()
+                            .gap_2()
+                            .when(multi_file, |r| {
+                                r.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut next = sel_snap.clone();
+                                    if checked {
+                                        if next.len() <= 1 {
+                                            this.inspector_note = Some(
+                                                "At least one file must remain selected."
+                                                    .to_string(),
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
+                                        next.retain(|&i| i != file_idx);
+                                    } else if !next.contains(&file_idx) {
+                                        next.push(file_idx);
+                                        next.sort_unstable();
+                                    }
+                                    match this.manager.update_torrent_files(id, next) {
+                                        Ok(()) => {
+                                            this.inspector_note = Some(
+                                                "Updated torrent file selection.".to_string(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            this.inspector_note =
+                                                Some(format!("File selection error: {e}"));
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                            })
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(kv_row("URL", snap.url.clone(), muted))
-                                    .child(kv_row(
-                                        "Save Path",
-                                        snap.save_path.display().to_string(),
-                                        muted,
-                                    ))
-                                    .child(kv_row("Status", status_text, muted))
-                                    .child(kv_row("Server", server_summary, muted)),
+                                div()
+                                    .size(px(13.0))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(if checked { primary } else { border_col })
+                                    .bg(if checked { primary } else { card_bg })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .when(checked, |b| {
+                                        b.child(ui_icon(ICON_CHECK, 9.0, primary_fg))
+                                    }),
                             )
                             .child(
-                                v_flex()
-                                    .w(px(295.0))
-                                    .gap_1()
-                                    .child(kv_row(
-                                        "Transferred",
-                                        format!(
-                                            "{} / {} ({:.1}%)",
-                                            format_bytes(disp.downloaded),
-                                            total_str,
-                                            if is_completed { 100.0 } else { pct }
-                                        ),
-                                        muted,
-                                    ))
-                                    .child(kv_row(
-                                        "Average",
-                                        format_speed_dual(disp.avg_speed_bps),
-                                        muted,
-                                    ))
-                                    .child(kv_row(
-                                        "Connections",
-                                        format!(
-                                            "{} active / {} max  ({})",
-                                            snap.active_connections,
-                                            snap.max_connections,
-                                            if snap.resumable { "Resumable" } else { "Single" }
-                                        ),
-                                        muted,
-                                    ))
-                                    .child(kv_row("Checksum", cs_label, muted)),
-                            ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(if checked { fg } else { muted })
+                                    .truncate()
+                                    .child(f.path.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .w(px(110.0))
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h(px(4.0))
+                                            .rounded_full()
+                                            .bg(track_bg)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(fpct / 100.0))
+                                                    .bg(bar_col),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(32.0))
+                                            .font_family("Consolas")
+                                            .text_color(muted)
+                                            .text_right()
+                                            .child(format!("{fpct:.0}%")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(136.0))
+                                    .font_family("Consolas")
+                                    .text_color(muted)
+                                    .text_right()
+                                    .truncate()
+                                    .child(format!(
+                                        "{} / {}",
+                                        format_bytes(f.downloaded_bytes),
+                                        format_bytes(f.length)
+                                    )),
+                            )
+                    })
+                    .collect();
+
+                let empty = rows.is_empty();
+                div()
+                    .id("details-files-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .px_4()
+                    .py_2()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .when(empty, |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .py_3()
+                                        .child("Waiting for torrent metadata from peers..."),
+                                )
+                            })
+                            .children(rows),
                     )
                     .into_any_element()
             }
@@ -1633,6 +2006,19 @@ impl MainWindow {
                     })
                     .collect();
                 let empty = rows.is_empty();
+                let torrent_swarm_msg = snap.torrent.as_ref().map(|t| {
+                    format!(
+                        "BitTorrent Swarm: {} connected / {} total peers • {} seeders • Upload ↑ {} ({} uploaded, Ratio {}) • Pieces {}/{}",
+                        t.peers_connected,
+                        t.peers_total,
+                        t.seeders,
+                        format_speed(disp.upload_speed_bps),
+                        format_bytes(t.uploaded_bytes),
+                        format_ratio(t.share_ratio),
+                        t.completed_pieces,
+                        t.total_pieces,
+                    )
+                });
 
                 div()
                     .id("details-conn-scroll")
@@ -1650,7 +2036,12 @@ impl MainWindow {
                                         .text_xs()
                                         .text_color(muted)
                                         .py_3()
-                                        .child("No active socket workers for this download."),
+                                        .child(
+                                            torrent_swarm_msg.unwrap_or_else(|| {
+                                                "No active socket workers for this download."
+                                                    .to_string()
+                                            }),
+                                        ),
                                 )
                             })
                             .children(rows),
@@ -1691,134 +2082,246 @@ impl MainWindow {
                     })
                     .collect();
 
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .px_4()
-                    .py_2p5()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(div().flex_1().child(Input::new(&self.refresh_url_input).xsmall()))
-                                    .child(
-                                        Button::new("btn-refresh-url")
+                if let Some(ref t) = snap.torrent {
+                    let cur_override = t.seeding_policy_override;
+                    let policy_btns: Vec<_> = [
+                        (None, "Default"),
+                        (Some(SeedingPolicy::PauseOnComplete), "Auto-pause"),
+                        (Some(SeedingPolicy::KeepSeeding), "Keep seeding"),
+                        (Some(SeedingPolicy::SeedToRatio(1.0)), "Ratio 1.0"),
+                        (Some(SeedingPolicy::SeedToRatio(2.0)), "Ratio 2.0"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (pol, lbl))| {
+                        let active = cur_override == pol;
+                        Button::new(SharedString::from(format!("insp-seed-{i}")))
+                            .xsmall()
+                            .with_variant(if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .label(lbl)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.manager.set_torrent_seeding_policy(id, pol);
+                                this.inspector_note = Some(match pol {
+                                    Some(p) => format!("Torrent seeding policy: {}", p.label()),
+                                    None => "Torrent seeding policy reset to global default."
+                                        .to_string(),
+                                });
+                                cx.notify();
+                            }))
+                    })
+                    .collect();
+
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .px_4()
+                        .py_2p5()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Seeding Policy:"),
+                                )
+                                .children(policy_btns)
+                                .when(is_seeding, |row| {
+                                    row.child(
+                                        Button::new("insp-stop-seeding")
                                             .secondary()
                                             .xsmall()
-                                            .icon(btn_icon(ICON_LINK))
-                                            .label("Refresh Link")
+                                            .icon(btn_icon(ICON_PAUSE))
+                                            .label("Stop Seeding")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let new_url = this
-                                                    .refresh_url_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .to_string();
-                                                if new_url.is_empty() {
-                                                    return;
-                                                }
-                                                if is_active {
-                                                    this.manager.pause(id);
-                                                }
-                                                match this.manager.refresh_url(id, new_url, None, true) {
-                                                    Ok(()) => {
+                                                this.manager.stop_seeding(id);
+                                                this.inspector_note = Some(
+                                                    "Seeding stopped — marked Completed."
+                                                        .to_string(),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Per-Download Speed Limit:"),
+                                )
+                                .children(preset_btns)
+                                .child(div().w(px(80.0)).child(Input::new(&self.file_limit_input).xsmall()))
+                                .child(
+                                    Button::new("insp-apply-limit")
+                                        .secondary()
+                                        .xsmall()
+                                        .label("Set")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let kbps = this
+                                                .file_limit_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .parse::<u64>()
+                                                .unwrap_or(0);
+                                            let bps =
+                                                if kbps == 0 { None } else { Some(kbps * 1024) };
+                                            this.manager.set_download_limit(id, bps);
+                                            this.inspector_note = Some(if let Some(b) = bps {
+                                                format!("Per-file cap set to {}/s", format_bytes(b))
+                                            } else {
+                                                "Per-file cap removed.".to_string()
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when_some(self.inspector_note.clone(), |col, msg| {
+                            col.child(div().text_xs().text_color(primary).truncate().child(msg))
+                        })
+                        .into_any_element()
+                } else {
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .px_4()
+                        .py_2p5()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(div().flex_1().child(Input::new(&self.refresh_url_input).xsmall()))
+                                        .child(
+                                            Button::new("btn-refresh-url")
+                                                .secondary()
+                                                .xsmall()
+                                                .icon(btn_icon(ICON_LINK))
+                                                .label("Refresh Link")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let new_url = this
+                                                        .refresh_url_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    if new_url.is_empty() {
+                                                        return;
+                                                    }
+                                                    if is_active {
+                                                        this.manager.pause(id);
+                                                    }
+                                                    match this.manager.refresh_url(id, new_url, None, true) {
+                                                        Ok(()) => {
+                                                            this.inspector_note = Some(
+                                                                "URL updated — resuming download."
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                        Err(e) => {
+                                                            this.inspector_note =
+                                                                Some(format!("Refresh failed: {e}"));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(div().flex_1().child(Input::new(&self.verify_hash_input).xsmall()))
+                                        .child(
+                                            Button::new("btn-verify-cs")
+                                                .secondary()
+                                                .xsmall()
+                                                .icon(btn_icon(ICON_SHIELD_CHECK))
+                                                .label("Verify Hash")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let hash = this
+                                                        .verify_hash_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    if hash.is_empty() || !is_completed {
                                                         this.inspector_note = Some(
-                                                            "URL updated — resuming download."
+                                                            "Finish download and enter MD5/SHA-256 hex."
                                                                 .to_string(),
                                                         );
+                                                        cx.notify();
+                                                        return;
                                                     }
-                                                    Err(e) => {
-                                                        this.inspector_note =
-                                                            Some(format!("Refresh failed: {e}"));
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(div().flex_1().child(Input::new(&self.verify_hash_input).xsmall()))
-                                    .child(
-                                        Button::new("btn-verify-cs")
-                                            .secondary()
-                                            .xsmall()
-                                            .icon(btn_icon(ICON_SHIELD_CHECK))
-                                            .label("Verify Hash")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let hash = this
-                                                    .verify_hash_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .to_string();
-                                                if hash.is_empty() || !is_completed {
-                                                    this.inspector_note = Some(
-                                                        "Finish download and enter MD5/SHA-256 hex."
-                                                            .to_string(),
-                                                    );
+                                                    this.manager.verify_download_checksum(id, hash);
                                                     cx.notify();
-                                                    return;
-                                                }
-                                                this.manager.verify_download_checksum(id, hash);
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Per-File Speed Limit:"),
-                            )
-                            .children(preset_btns)
-                            .child(div().w(px(80.0)).child(Input::new(&self.file_limit_input).xsmall()))
-                            .child(
-                                Button::new("insp-apply-limit")
-                                    .secondary()
-                                    .xsmall()
-                                    .label("Set")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let kbps = this
-                                            .file_limit_input
-                                            .read(cx)
-                                            .value()
-                                            .trim()
-                                            .parse::<u64>()
-                                            .unwrap_or(0);
-                                        let bps = if kbps == 0 { None } else { Some(kbps * 1024) };
-                                        this.manager.set_download_limit(id, bps);
-                                        this.inspector_note = Some(if let Some(b) = bps {
-                                            format!("Per-file cap set to {}/s", format_bytes(b))
-                                        } else {
-                                            "Per-file cap removed.".to_string()
-                                        });
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when_some(self.inspector_note.clone(), |col, msg| {
-                        col.child(div().text_xs().text_color(primary).truncate().child(msg))
-                    })
-                    .into_any_element()
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Per-File Speed Limit:"),
+                                )
+                                .children(preset_btns)
+                                .child(div().w(px(80.0)).child(Input::new(&self.file_limit_input).xsmall()))
+                                .child(
+                                    Button::new("insp-apply-limit")
+                                        .secondary()
+                                        .xsmall()
+                                        .label("Set")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let kbps = this
+                                                .file_limit_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .parse::<u64>()
+                                                .unwrap_or(0);
+                                            let bps = if kbps == 0 { None } else { Some(kbps * 1024) };
+                                            this.manager.set_download_limit(id, bps);
+                                            this.inspector_note = Some(if let Some(b) = bps {
+                                                format!("Per-file cap set to {}/s", format_bytes(b))
+                                            } else {
+                                                "Per-file cap removed.".to_string()
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when_some(self.inspector_note.clone(), |col, msg| {
+                            col.child(div().text_xs().text_color(primary).truncate().child(msg))
+                        })
+                        .into_any_element()
+                }
             }
         };
 
         v_flex()
-            .h(px(178.0))
+            .h(px(194.0))
             .bg(sidebar_bg)
             .border_t_1()
             .border_color(border_col)
@@ -1837,9 +2340,19 @@ impl MainWindow {
                             .gap_4()
                             .items_center()
                             .child(tab_btn(DetailsTab::General, "General".to_string()))
+                            .when(is_torrent, |row| {
+                                row.child(tab_btn(
+                                    DetailsTab::Files,
+                                    format!("Files ({torrent_files_count})"),
+                                ))
+                            })
                             .child(tab_btn(
                                 DetailsTab::Connections,
-                                format!("Connections ({worker_count})"),
+                                if is_torrent {
+                                    format!("Swarm ({torrent_peers_count})")
+                                } else {
+                                    format!("Connections ({worker_count})")
+                                },
                             ))
                             .child(tab_btn(DetailsTab::Tools, "Tools".to_string())),
                     )
@@ -1847,6 +2360,19 @@ impl MainWindow {
                         h_flex()
                             .gap_1()
                             .items_center()
+                            .when(is_seeding, |row| {
+                                row.child(
+                                    Button::new("det-stop-seed")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(btn_icon(ICON_PAUSE))
+                                        .label("Stop Seeding")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.manager.stop_seeding(id);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("det-copy-url")
                                     .ghost()
@@ -1862,7 +2388,7 @@ impl MainWindow {
                                         cx.notify();
                                     })),
                             )
-                            .when(is_completed, |row| {
+                            .when(is_completed || is_seeding, |row| {
                                 row.child(
                                     Button::new("det-open")
                                         .ghost()
@@ -1966,6 +2492,7 @@ impl MainWindow {
         total_items: usize,
         active_cnt: usize,
         total_speed: u64,
+        total_upload_speed: u64,
         global_cap: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2010,6 +2537,14 @@ impl MainWindow {
                             }))
                             .child(limit_str),
                     )
+                    .when(total_upload_speed > 0, |row| {
+                        row.child(
+                            div()
+                                .font_family("Consolas")
+                                .text_color(hex(0x1EA896))
+                                .child(format!("↑ {}", format_speed(total_upload_speed))),
+                        )
+                    })
                     .child(
                         div()
                             .font_family("Consolas")

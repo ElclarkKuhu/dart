@@ -256,7 +256,7 @@ pub async fn probe_stream(
                 is_live: parsed.is_dynamic,
             })
         }
-        DownloadKind::Http => bail!("Not a stream manifest"),
+        DownloadKind::Http | DownloadKind::Torrent => bail!("Not a stream manifest"),
     }
 }
 
@@ -759,7 +759,7 @@ pub async fn run_stream_download(
             )
             .await?
         }
-        DownloadKind::Http => bail!("Expected HLS/DASH kind"),
+        DownloadKind::Http | DownloadKind::Torrent => bail!("Expected HLS/DASH kind"),
     };
 
     let _ = std::fs::remove_dir_all(&seg_dir);

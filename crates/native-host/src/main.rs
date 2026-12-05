@@ -86,8 +86,23 @@ fn launch_dart_app() -> Result<()> {
     Ok(())
 }
 
+fn send_ipc_envelope(mut stream: TcpStream, token: &str, payload: &Value) -> Result<Value> {
+    let env = IpcEnvelope { token, payload };
+    let mut line = serde_json::to_vec(&env)?;
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    stream.flush()?;
+
+    let mut resp_line = String::new();
+    let mut reader = std::io::BufReader::new(stream);
+    use std::io::BufRead;
+    reader.read_line(&mut resp_line)?;
+    let resp: Value = serde_json::from_str(resp_line.trim())?;
+    Ok(resp)
+}
+
 fn forward_to_app(payload: &Value) -> Result<Value> {
-    let (mut stream, info) = match try_connect_ipc() {
+    let (stream, info) = match try_connect_ipc() {
         Some(pair) => pair,
         None => {
             launch_dart_app()?;
@@ -104,21 +119,7 @@ fn forward_to_app(payload: &Value) -> Result<Value> {
         }
     };
 
-    let env = IpcEnvelope {
-        token: &info.token,
-        payload,
-    };
-    let mut line = serde_json::to_vec(&env)?;
-    line.push(b'\n');
-    stream.write_all(&line)?;
-    stream.flush()?;
-
-    let mut resp_line = String::new();
-    let mut reader = std::io::BufReader::new(stream);
-    use std::io::BufRead;
-    reader.read_line(&mut resp_line)?;
-    let resp: Value = serde_json::from_str(resp_line.trim())?;
-    Ok(resp)
+    send_ipc_envelope(stream, &info.token, payload)
 }
 
 fn main() {
@@ -144,7 +145,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{BufRead, BufReader, Cursor};
+    use std::net::TcpListener;
 
     #[test]
     fn roundtrip_native_message_framing() {
@@ -155,5 +157,70 @@ mod tests {
         let mut cursor = Cursor::new(wire);
         let decoded = read_native_message(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, input_json);
+    }
+
+    #[test]
+    fn roundtrip_magnet_and_torrent_native_messages() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu+24.04+LTS&tr=udp%3A%2F%2Ftracker.example.org%3A6969";
+        let magnet_msg = serde_json::json!({
+            "type": "add_download",
+            "url": magnet,
+            "filename": null,
+            "headers": {},
+            "kind": "Torrent"
+        });
+        let torrent_msg = serde_json::json!({
+            "type": "add_download",
+            "url": "https://tracker.example.org/download.php?id=42&file=ubuntu.iso.torrent",
+            "filename": null,
+            "headers": {
+                "Cookie": "uid=1; pass=abc",
+                "Referer": "https://tracker.example.org/details.php?id=42"
+            },
+            "kind": "Torrent"
+        });
+
+        let mut wire = Vec::new();
+        write_native_message(&mut wire, &magnet_msg).unwrap();
+        write_native_message(&mut wire, &torrent_msg).unwrap();
+
+        let mut cursor = Cursor::new(wire);
+        assert_eq!(read_native_message(&mut cursor).unwrap().unwrap(), magnet_msg);
+        assert_eq!(read_native_message(&mut cursor).unwrap().unwrap(), torrent_msg);
+        assert!(read_native_message(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn forwards_magnet_and_torrent_envelopes_over_ipc() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let received: Value = serde_json::from_str(line.trim()).unwrap();
+
+            let mut writer = stream;
+            writer.write_all(b"{\"ok\":true}\n").unwrap();
+            writer.flush().unwrap();
+            received
+        });
+
+        let payload = serde_json::json!({
+            "type": "add_download",
+            "url": "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&dn=Test+Archive",
+            "filename": null,
+            "headers": {},
+            "kind": "Torrent"
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let resp = send_ipc_envelope(stream, "secret-token", &payload).unwrap();
+        assert_eq!(resp, serde_json::json!({ "ok": true }));
+
+        let received = server.join().unwrap();
+        assert_eq!(received["token"], "secret-token");
+        assert_eq!(received["payload"], payload);
     }
 }

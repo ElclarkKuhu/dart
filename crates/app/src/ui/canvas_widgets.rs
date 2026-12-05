@@ -12,11 +12,14 @@ pub fn segment_map_bar(snap: &DownloadSnapshot, height: Pixels, dark: bool) -> i
     let seg_total = snap.segments_total;
     let seg_done = snap.segments_done;
     let is_completed = snap.status == DownloadStatus::Completed;
+    let is_seeding = snap.status == DownloadStatus::Seeding;
     let is_failed = matches!(snap.status, DownloadStatus::Failed(_));
 
     let track_bg = if dark { hex(0x242832) } else { hex(0xE3E7EF) };
     let done_color = if is_failed {
         hex(0xDC4C46)
+    } else if is_seeding {
+        hex(0x1EA896)
     } else if is_completed {
         hex(0x2EA067)
     } else if dark {
@@ -43,7 +46,13 @@ pub fn segment_map_bar(snap: &DownloadSnapshot, height: Pixels, dark: bool) -> i
             let bottom = bounds.bottom();
 
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                if let Some(tot) = total.filter(|&t| t > 0) {
+                if (is_completed || is_seeding) && ranges.is_empty() {
+                    let rect = Bounds::from_corners(
+                        point(px(left), top),
+                        point(px(left + w), bottom),
+                    );
+                    window.paint_quad(fill(rect, done_color));
+                } else if let Some(tot) = total.filter(|&t| t > 0) {
                     let tot_f = tot as f64;
                     for (s, e) in &ranges {
                         let x0 = left + ((*s as f64 / tot_f) as f32) * w;

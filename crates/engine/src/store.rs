@@ -43,6 +43,11 @@ pub fn load_state(data_dir: &Path) -> PersistedState {
                     d.instant_speed_bps = 0;
                     d.active_connections = 0;
                     d.workers.clear();
+                    if let Some(t) = &mut d.torrent {
+                        t.upload_speed_bps = 0;
+                        t.peers_connected = 0;
+                        t.seeders = 0;
+                    }
                 }
             }
             return state;

@@ -1,12 +1,17 @@
 use crate::platform::bring_window_to_front_once;
 use crate::ui::format::format_bytes;
 use crate::ui::icons::{
-    ICON_COPY, ICON_FOLDER_OPEN, ICON_PAUSE, ICON_PLAY, ICON_SEARCH, btn_icon,
+    ICON_CHECK, ICON_COPY, ICON_FILE, ICON_FOLDER_OPEN, ICON_PAUSE, ICON_PLAY, ICON_SEARCH,
+    btn_icon, ui_icon,
 };
 use crate::ui::progress_dialog::open_progress_dialog;
-use dart_engine::{DownloadKind, DownloadManager, DownloadRequest, StreamVariant};
+use crate::ui::theme::hex;
+use dart_engine::{
+    DownloadKind, DownloadManager, DownloadRequest, StreamVariant, TorrentProbe, is_torrent_source,
+};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -18,6 +23,15 @@ use std::sync::{Arc, OnceLock};
 enum ProbeUiOutcome {
     Http(dart_engine::ProbeResult),
     Stream(dart_engine::StreamProbe),
+    Torrent(TorrentProbe),
+}
+
+fn is_valid_source(input: &str) -> bool {
+    let s = input.trim();
+    !s.is_empty()
+        && (s.starts_with("http://")
+            || s.starts_with("https://")
+            || is_torrent_source(s, None))
 }
 
 static ADD_WIN: OnceLock<Mutex<Option<AnyWindowHandle>>> = OnceLock::new();
@@ -45,10 +59,10 @@ pub fn open_add_window(
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(560.0), px(410.0)),
+            size(px(580.0), px(470.0)),
             cx,
         ))),
-        window_min_size: Some(size(px(480.0), px(360.0))),
+        window_min_size: Some(size(px(500.0), px(390.0))),
         titlebar: Some(TitlebarOptions {
             title: Some("Add Download - Dart".into()),
             ..Default::default()
@@ -81,6 +95,8 @@ pub struct AddDownloadWindow {
     probing: bool,
     variants: Vec<StreamVariant>,
     selected_variant_idx: usize,
+    torrent_probe: Option<TorrentProbe>,
+    selected_torrent_files: Vec<bool>,
     detected_kind: Option<DownloadKind>,
     pending_headers: HashMap<String, String>,
 }
@@ -97,16 +113,16 @@ impl AddDownloadWindow {
             .read_from_clipboard()
             .and_then(|item| item.text())
             .map(|t| t.trim().to_string())
-            .filter(|t| t.starts_with("http://") || t.starts_with("https://"))
+            .filter(|t| is_valid_source(t))
             .unwrap_or_default();
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://example.com/file.zip or .m3u8 / .mpd")
+                .placeholder("https://..., magnet:?xt=urn:btih:..., or path to .torrent")
                 .default_value(clip_url)
         });
         let filename_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Auto-detected from server"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Auto-detected from server or torrent"));
         let dir_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(settings.default_save_dir.to_string_lossy().to_string())
@@ -131,31 +147,52 @@ impl AddDownloadWindow {
             probing: false,
             variants: Vec::new(),
             selected_variant_idx: 0,
+            torrent_probe: None,
+            selected_torrent_files: Vec::new(),
             detected_kind: None,
             pending_headers: HashMap::new(),
         }
     }
 
+    fn reset_probe_state(&mut self) {
+        self.variants.clear();
+        self.selected_variant_idx = 0;
+        self.torrent_probe = None;
+        self.selected_torrent_files.clear();
+        self.detected_kind = None;
+    }
+
     fn trigger_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.url_input.read(cx).value().trim().to_string();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            self.probe_msg = Some("Enter a valid http:// or https:// URL first.".to_string());
+        if !is_valid_source(&url) {
+            self.probe_msg = Some(
+                "Enter a valid http(s):// URL, magnet:? link, or .torrent file path.".to_string(),
+            );
             cx.notify();
             return;
         }
         self.probing = true;
-        self.probe_msg = Some("Probing URL...".to_string());
-        self.variants.clear();
+        let is_torrent = is_torrent_source(&url, None);
+        self.probe_msg = Some(if is_torrent {
+            "Inspecting torrent metadata...".to_string()
+        } else {
+            "Probing URL...".to_string()
+        });
+        self.reset_probe_state();
         let headers = self.pending_headers.clone();
+        let mgr = Arc::clone(&self.manager);
         let rt = self.rt.clone();
         let window_handle = window.window_handle();
 
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    if let Some(kind) = dart_engine::stream::detect_stream_kind(&url, None) {
+                    if is_torrent {
+                        let tp = mgr.probe_torrent(&url, &headers).await?;
+                        Ok::<_, anyhow::Error>(ProbeUiOutcome::Torrent(tp))
+                    } else if let Some(kind) = dart_engine::stream::detect_stream_kind(&url, None) {
                         let sp = DownloadManager::probe_stream(&url, &headers, Some(kind)).await?;
-                        Ok::<_, anyhow::Error>(ProbeUiOutcome::Stream(sp))
+                        Ok(ProbeUiOutcome::Stream(sp))
                     } else {
                         let p = DownloadManager::probe_url(&url, &headers).await?;
                         Ok(ProbeUiOutcome::Http(p))
@@ -206,6 +243,27 @@ impl AddDownloadWindow {
                                 win.variants.len().max(1)
                             ));
                         }
+                        Ok(Ok(ProbeUiOutcome::Torrent(tp))) => {
+                            win.detected_kind = Some(DownloadKind::Torrent);
+                            if !tp.name.is_empty()
+                                && win.filename_input.read(cx).value().trim().is_empty()
+                            {
+                                win.filename_input.update(cx, |st, cx| {
+                                    st.set_value(tp.name.clone(), window, cx)
+                                });
+                            }
+                            win.selected_torrent_files = vec![true; tp.files.len()];
+                            let hash_short: String = tp.info_hash.chars().take(12).collect();
+                            let priv_suffix = if tp.is_private { " • Private" } else { "" };
+                            win.probe_msg = Some(format!(
+                                "Torrent • {} • {} file(s) • {}{}",
+                                format_bytes(tp.total_bytes),
+                                tp.files.len().max(1),
+                                hash_short,
+                                priv_suffix,
+                            ));
+                            win.torrent_probe = Some(tp);
+                        }
                         Ok(Err(e)) => {
                             win.probe_msg = Some(format!("Probe error: {e}"));
                         }
@@ -222,11 +280,51 @@ impl AddDownloadWindow {
 
     fn submit(&mut self, auto_start: bool, window: &mut Window, cx: &mut Context<Self>) {
         let url = self.url_input.read(cx).value().trim().to_string();
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            self.probe_msg = Some("Please enter a valid http:// or https:// URL.".to_string());
+        if !is_valid_source(&url) {
+            self.probe_msg = Some(
+                "Please enter a valid http(s):// URL, magnet:? link, or .torrent file path."
+                    .to_string(),
+            );
             cx.notify();
             return;
         }
+        let is_torrent = is_torrent_source(&url, None);
+        let probe_matches_url = self
+            .torrent_probe
+            .as_ref()
+            .is_some_and(|p| p.source == url);
+
+        let selected_files = if probe_matches_url {
+            if let Some(ref tp) = self.torrent_probe {
+                if !tp.files.is_empty() && tp.files.len() == self.selected_torrent_files.len() {
+                    let chosen: Vec<usize> = tp
+                        .files
+                        .iter()
+                        .zip(self.selected_torrent_files.iter())
+                        .filter(|(_, sel)| **sel)
+                        .map(|(f, _)| f.index)
+                        .collect();
+                    if chosen.is_empty() {
+                        self.probe_msg =
+                            Some("Select at least one file from the torrent.".to_string());
+                        cx.notify();
+                        return;
+                    }
+                    if chosen.len() < tp.files.len() {
+                        Some(chosen)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let dir_str = self.dir_input.read(cx).value().trim().to_string();
         let save_dir = if dir_str.is_empty() {
             self.manager.settings().default_save_dir
@@ -243,20 +341,31 @@ impl AddDownloadWindow {
             .parse::<u8>()
             .unwrap_or(self.conns_selected)
             .clamp(1, 32);
-        let checksum =
-            Some(self.checksum_input.read(cx).value().trim().to_string()).filter(|s| !s.is_empty());
-        let selected_variant = self
-            .variants
-            .get(self.selected_variant_idx)
-            .map(|v| v.id.clone());
+        let checksum = if is_torrent {
+            None
+        } else {
+            Some(self.checksum_input.read(cx).value().trim().to_string()).filter(|s| !s.is_empty())
+        };
+        let selected_variant = if is_torrent {
+            None
+        } else {
+            self.variants
+                .get(self.selected_variant_idx)
+                .map(|v| v.id.clone())
+        };
 
         let mut req = DownloadRequest::new(url, save_dir);
         req.filename = filename;
         req.max_connections = max_conns;
         req.expected_checksum = checksum;
         req.auto_start = auto_start;
-        req.kind = self.detected_kind;
+        req.kind = if is_torrent {
+            Some(DownloadKind::Torrent)
+        } else {
+            self.detected_kind.filter(|k| *k != DownloadKind::Torrent)
+        };
         req.selected_variant = selected_variant;
+        req.selected_files = selected_files;
         req.headers = self.pending_headers.clone();
 
         let id = self.manager.add_download(req);
@@ -278,6 +387,14 @@ impl Render for AddDownloadWindow {
         let border_col = theme.border;
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
+        let primary = theme.primary;
+        let primary_fg = theme.primary_foreground;
+        let list_hover = theme.list_hover;
+        let torrent_accent = hex(0x1EA896);
+
+        let cur_url = self.url_input.read(cx).value();
+        let is_torrent = is_torrent_source(cur_url.trim(), None)
+            || self.detected_kind == Some(DownloadKind::Torrent);
 
         let variant_buttons: Vec<_> = self
             .variants
@@ -320,6 +437,140 @@ impl Render for AddDownloadWindow {
             })
             .collect();
 
+        let torrent_files_section: Option<AnyElement> = self.torrent_probe.as_ref().and_then(|tp| {
+            if tp.files.is_empty() {
+                return None;
+            }
+            let total_files = tp.files.len();
+            let mut selected_count = 0usize;
+            let mut selected_bytes = 0u64;
+            for (f, &sel) in tp.files.iter().zip(self.selected_torrent_files.iter()) {
+                if sel {
+                    selected_count += 1;
+                    selected_bytes = selected_bytes.saturating_add(f.length);
+                }
+            }
+            let list_h = ((total_files as f32) * 24.0 + 8.0).clamp(40.0, 144.0);
+
+            let rows: Vec<AnyElement> = tp
+                .files
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let checked = self
+                        .selected_torrent_files
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(true);
+                    h_flex()
+                        .id(SharedString::from(format!("add-tf-{idx}")))
+                        .h(px(23.0))
+                        .px_2()
+                        .rounded_sm()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(move |h| h.bg(list_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(slot) = this.selected_torrent_files.get_mut(idx) {
+                                *slot = !*slot;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .size(px(14.0))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(if checked { primary } else { border_col })
+                                .bg(if checked { primary } else { card_bg })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .when(checked, |b| {
+                                    b.child(ui_icon(ICON_CHECK, 10.0, primary_fg))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(if checked { fg } else { muted })
+                                .truncate()
+                                .child(f.path.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .text_xs()
+                                .text_color(muted)
+                                .flex_shrink_0()
+                                .child(format_bytes(f.length)),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            Some(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div().text_xs().text_color(muted).child(format!(
+                                    "Files ({selected_count} / {total_files} selected • {})",
+                                    format_bytes(selected_bytes)
+                                )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("add-tf-all")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("All")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                for s in &mut this.selected_torrent_files {
+                                                    *s = true;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("add-tf-none")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("None")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                for s in &mut this.selected_torrent_files {
+                                                    *s = false;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("add-torrent-files-scroll")
+                            .h(px(list_h))
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .overflow_y_scrollbar()
+                            .p_1()
+                            .child(v_flex().gap_0p5().children(rows)),
+                    )
+                    .into_any_element(),
+            )
+        });
+
         v_flex()
             .size_full()
             .bg(bg)
@@ -327,12 +578,65 @@ impl Render for AddDownloadWindow {
             .child(
                 v_flex()
                     .flex_1()
+                    .min_h_0()
                     .p_5()
                     .gap_3()
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(div().text_xs().text_color(muted).child("URL"))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child("URL / Magnet / .torrent"),
+                                            )
+                                            .when(is_torrent, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .rounded_sm()
+                                                        .bg(torrent_accent.opacity(0.16))
+                                                        .border_1()
+                                                        .border_color(torrent_accent.opacity(0.35))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(torrent_accent)
+                                                        .child("TORRENT"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("add-browse-torrent-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(btn_icon(ICON_FILE))
+                                            .label("Browse .torrent")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(file) = rfd::FileDialog::new()
+                                                    .add_filter("BitTorrent files", &["torrent"])
+                                                    .pick_file()
+                                                {
+                                                    let path_str =
+                                                        file.to_string_lossy().to_string();
+                                                    this.url_input.update(cx, |st, cx| {
+                                                        st.set_value(path_str, window, cx)
+                                                    });
+                                                    this.filename_input.update(cx, |st, cx| {
+                                                        st.set_value("", window, cx)
+                                                    });
+                                                    this.trigger_probe(window, cx);
+                                                }
+                                            })),
+                                    ),
+                            )
                             .child(
                                 h_flex()
                                     .gap_1p5()
@@ -349,9 +653,12 @@ impl Render for AddDownloadWindow {
                                                     .and_then(|item| item.text())
                                                 {
                                                     let cleaned = txt.trim().to_string();
+                                                    this.reset_probe_state();
+                                                    this.probe_msg = None;
                                                     this.url_input.update(cx, |st, cx| {
                                                         st.set_value(cleaned, window, cx)
                                                     });
+                                                    cx.notify();
                                                 }
                                             })),
                                     )
@@ -389,6 +696,7 @@ impl Render for AddDownloadWindow {
                                 .child(h_flex().flex_wrap().gap_1p5().children(variant_buttons)),
                         )
                     })
+                    .when_some(torrent_files_section, |this, el| this.child(el))
                     .child(
                         h_flex()
                             .gap_3()
@@ -396,26 +704,34 @@ impl Render for AddDownloadWindow {
                                 v_flex()
                                     .flex_1()
                                     .gap_1()
-                                    .child(div().text_xs().text_color(muted).child("Filename"))
+                                    .child(div().text_xs().text_color(muted).child(if is_torrent {
+                                        "Name (optional)"
+                                    } else {
+                                        "Filename"
+                                    }))
                                     .child(Input::new(&self.filename_input).small()),
                             )
-                            .child(
-                                v_flex()
-                                    .w(px(195.0))
-                                    .gap_1()
-                                    .child(div().text_xs().text_color(muted).child("Connections"))
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .children(conn_presets)
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .child(Input::new(&self.conns_input).xsmall()),
-                                            ),
-                                    ),
-                            ),
+                            .when(!is_torrent, |row| {
+                                row.child(
+                                    v_flex()
+                                        .w(px(195.0))
+                                        .gap_1()
+                                        .child(
+                                            div().text_xs().text_color(muted).child("Connections"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .children(conn_presets)
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .child(Input::new(&self.conns_input).xsmall()),
+                                                ),
+                                        ),
+                                )
+                            }),
                     )
                     .child(
                         v_flex()
@@ -447,12 +763,19 @@ impl Render for AddDownloadWindow {
                                     ),
                             ),
                     )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("Checksum (optional)"))
-                            .child(Input::new(&self.checksum_input).small()),
-                    ),
+                    .when(!is_torrent, |col| {
+                        col.child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Checksum (optional)"),
+                                )
+                                .child(Input::new(&self.checksum_input).small()),
+                        )
+                    }),
             )
             .child(
                 h_flex()

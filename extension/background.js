@@ -1,7 +1,9 @@
 const HOST_NAME = "com.dart.host";
+const MENU_DOWNLOAD_LINK = "dart-download-link";
 
 const DEFAULT_SETTINGS = {
   interceptDownloads: true,
+  interceptTorrents: true,
   sniffStreams: true,
   minSizeMb: 1
 };
@@ -32,6 +34,9 @@ function sendNative(payload) {
 }
 
 async function buildCookieHeader(url) {
+  if (!url || !/^https?:\/\//i.test(url)) {
+    return "";
+  }
   try {
     const cookies = await chrome.cookies.getAll({ url });
     if (!cookies || cookies.length === 0) return "";
@@ -60,6 +65,40 @@ function extractSafeHeaders(rawHeaders) {
     }
   }
   return out;
+}
+
+function isMagnetUrl(url) {
+  return typeof url === "string" && /^magnet:\?/i.test(url.trim());
+}
+
+function isTorrentUrl(url, mime, filename) {
+  const u = (url || "").trim();
+  const m = (mime || "").toLowerCase();
+  const f = (filename || "").toLowerCase();
+  if (m.includes("application/x-bittorrent") || m.includes("application/bittorrent")) {
+    return true;
+  }
+  if (f.endsWith(".torrent")) {
+    return true;
+  }
+  if (/^https?:\/\//i.test(u)) {
+    try {
+      const parsed = new URL(u);
+      if (parsed.pathname.toLowerCase().endsWith(".torrent")) {
+        return true;
+      }
+      for (const val of parsed.searchParams.values()) {
+        if (val.toLowerCase().endsWith(".torrent")) {
+          return true;
+        }
+      }
+    } catch {
+      if (/\.torrent(\?|#|$)/i.test(u)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function isMediaStream(url, contentType) {
@@ -167,45 +206,136 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
-// Intercept standard browser downloads
+async function forwardDownloadToDart({
+  url,
+  filename = null,
+  headers = {},
+  referer = null,
+  mime = null,
+  kind = null
+}) {
+  const trimmedUrl = (url || "").trim();
+  if (!trimmedUrl) {
+    return { ok: false, error: "Empty URL" };
+  }
+
+  const magnet = isMagnetUrl(trimmedUrl);
+  const torrent = magnet || isTorrentUrl(trimmedUrl, mime, filename);
+  const effectiveKind = kind || (torrent ? "Torrent" : isMediaStream(trimmedUrl, mime) || "Http");
+
+  let finalHeaders = {};
+  if (!magnet && /^https?:\/\//i.test(trimmedUrl)) {
+    finalHeaders = { ...headers };
+    if (!finalHeaders["User-Agent"] && !finalHeaders["user-agent"]) {
+      finalHeaders["User-Agent"] = navigator.userAgent;
+    }
+    if (referer && !finalHeaders["Referer"] && !finalHeaders["referer"]) {
+      finalHeaders["Referer"] = referer;
+    }
+    if (!finalHeaders["Cookie"] && !finalHeaders["cookie"]) {
+      const ck = await buildCookieHeader(trimmedUrl);
+      if (ck) finalHeaders["Cookie"] = ck;
+    }
+  }
+
+  const finalFilename = effectiveKind === "Torrent" ? null : filename || null;
+
+  return sendNative({
+    type: "add_download",
+    url: trimmedUrl,
+    filename: finalFilename,
+    headers: finalHeaders,
+    kind: effectiveKind
+  });
+}
+
+function setupContextMenus() {
+  chrome.contextMenus.removeAll(() => {
+    void chrome.runtime.lastError;
+    chrome.contextMenus.create(
+      {
+        id: MENU_DOWNLOAD_LINK,
+        title: "Download with Dart",
+        contexts: ["link"]
+      },
+      () => {
+        void chrome.runtime.lastError;
+      }
+    );
+  });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  setupContextMenus();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  setupContextMenus();
+});
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== MENU_DOWNLOAD_LINK) return;
+  const linkUrl = (info.linkUrl || "").trim();
+  if (!linkUrl) return;
+
+  const magnet = isMagnetUrl(linkUrl);
+  const httpLink = /^https?:\/\//i.test(linkUrl);
+  if (!magnet && !httpLink) return;
+
+  (async () => {
+    const cached = httpLink ? requestHeadersByUrl.get(linkUrl) : null;
+    await forwardDownloadToDart({
+      url: linkUrl,
+      filename: null,
+      headers: cached ? cached.headers : {},
+      referer: httpLink ? info.pageUrl || tab?.url || null : null,
+      mime: null,
+      kind: null
+    });
+  })();
+});
+
+// Intercept standard browser downloads and .torrent files
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   (async () => {
     const settings = await getSettings();
     const url = item.finalUrl || item.url || "";
-    if (!settings.interceptDownloads || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+    if (!/^https?:\/\//i.test(url)) {
       suggest();
       return;
     }
 
-    const minBytes = Math.max(0, Number(settings.minSizeMb || 0)) * 1024 * 1024;
-    if (item.totalBytes > 0 && item.totalBytes < minBytes) {
-      suggest();
-      return;
+    const torrent = isTorrentUrl(url, item.mime, item.filename);
+    if (torrent) {
+      if (!settings.interceptTorrents) {
+        suggest();
+        return;
+      }
+    } else {
+      if (!settings.interceptDownloads) {
+        suggest();
+        return;
+      }
+      const minBytes = Math.max(0, Number(settings.minSizeMb || 0)) * 1024 * 1024;
+      if (item.totalBytes > 0 && item.totalBytes < minBytes) {
+        suggest();
+        return;
+      }
     }
 
     const cached = requestHeadersByUrl.get(url) || requestHeadersByUrl.get(item.url);
-    const headers = { ...(cached ? cached.headers : {}) };
-    if (!headers["User-Agent"]) {
-      headers["User-Agent"] = navigator.userAgent;
-    }
-    if (item.referrer && !headers["Referer"]) {
-      headers["Referer"] = item.referrer;
-    }
-    if (!headers["Cookie"] && !headers["cookie"]) {
-      const ck = await buildCookieHeader(url);
-      if (ck) headers["Cookie"] = ck;
-    }
-
-    const res = await sendNative({
-      type: "add_download",
+    const res = await forwardDownloadToDart({
       url,
-      filename: item.filename || null,
-      headers,
-      kind: isMediaStream(url, item.mime) || "Http"
+      filename: torrent ? null : item.filename || null,
+      headers: cached ? cached.headers : {},
+      referer: item.referrer || null,
+      mime: item.mime || null,
+      kind: torrent ? "Torrent" : isMediaStream(url, item.mime) || "Http"
     });
 
     if (res && res.ok) {
       chrome.downloads.cancel(item.id, () => {
+        if (chrome.runtime.lastError) return;
         chrome.downloads.erase({ id: item.id });
       });
     } else {
@@ -230,18 +360,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "send_download") {
-      const headers = { ...(msg.headers || {}) };
-      if (!headers["User-Agent"]) headers["User-Agent"] = navigator.userAgent;
-      if (!headers["Cookie"]) {
-        const ck = await buildCookieHeader(msg.url);
-        if (ck) headers["Cookie"] = ck;
-      }
-      const res = await sendNative({
-        type: "add_download",
+      const res = await forwardDownloadToDart({
         url: msg.url,
         filename: msg.filename || null,
-        headers,
-        kind: msg.kind || isMediaStream(msg.url, null) || "Http"
+        headers: msg.headers || {},
+        referer: msg.referer || null,
+        mime: msg.mime || null,
+        kind: msg.kind || null
       });
       sendResponse(res);
       return;

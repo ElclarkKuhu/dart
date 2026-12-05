@@ -49,6 +49,9 @@ pub fn btn_icon(path: &'static str) -> Icon {
 }
 
 pub fn file_type_icon(filename: &str, kind: DownloadKind) -> (&'static str, Hsla) {
+    if kind == DownloadKind::Torrent {
+        return (ICON_GLOBE, hsla(168.0 / 360.0, 0.70, 0.44, 1.0));
+    }
     if matches!(kind, DownloadKind::Hls | DownloadKind::Dash) {
         return (ICON_FILM, hsla(270.0 / 360.0, 0.78, 0.65, 1.0));
     }

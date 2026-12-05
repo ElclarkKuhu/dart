@@ -115,23 +115,38 @@ fn handle_payload(payload: serde_json::Value, bridge: &IpcBridge) -> serde_json:
             bridge.push(IpcCommand::FocusWindow);
             serde_json::json!({ "ok": true })
         }
-        "add_download" | "add_stream" => {
-            let Some(url) = payload.get("url").and_then(|v| v.as_str()) else {
+        "add_download" | "add_stream" | "add_torrent" => {
+            let Some(raw_url) = payload.get("url").and_then(|v| v.as_str()) else {
                 return serde_json::json!({ "ok": false, "error": "Missing URL" });
             };
+            let url = raw_url.trim();
+            if url.is_empty() {
+                return serde_json::json!({ "ok": false, "error": "Missing URL" });
+            }
             let filename = payload
                 .get("filename")
                 .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let headers: HashMap<String, String> = payload
                 .get("headers")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
-            let kind = match payload.get("kind").and_then(|v| v.as_str()) {
-                Some("Hls") => DownloadKind::Hls,
-                Some("Dash") => DownloadKind::Dash,
-                _ => dart_engine::stream::detect_stream_kind(url, None)
-                    .unwrap_or(DownloadKind::Http),
+            let kind = if msg_type == "add_torrent" {
+                DownloadKind::Torrent
+            } else {
+                match payload
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("torrent") => DownloadKind::Torrent,
+                    Some("hls") => DownloadKind::Hls,
+                    Some("dash") => DownloadKind::Dash,
+                    Some("http") => DownloadKind::Http,
+                    _ => dart_engine::detect_download_kind(url, None),
+                }
             };
             bridge.push(IpcCommand::AddDownload {
                 url: url.to_string(),
@@ -174,6 +189,80 @@ mod tests {
                 assert_eq!(*kind, DownloadKind::Hls);
             }
             _ => panic!("Expected AddDownload"),
+        }
+    }
+
+    #[test]
+    fn handles_magnet_and_torrent_payloads() {
+        let bridge = IpcBridge::new();
+
+        let magnet_resp = handle_payload(
+            serde_json::json!({
+                "type": "add_download",
+                "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu",
+                "filename": null,
+                "headers": {}
+            }),
+            &bridge,
+        );
+        assert_eq!(magnet_resp["ok"], true);
+
+        let torrent_url_resp = handle_payload(
+            serde_json::json!({
+                "type": "add_download",
+                "url": "https://tracker.example.com/download/release.torrent",
+                "filename": null,
+                "headers": { "Cookie": "sid=abc" },
+                "kind": "Torrent"
+            }),
+            &bridge,
+        );
+        assert_eq!(torrent_url_resp["ok"], true);
+
+        let local_resp = handle_payload(
+            serde_json::json!({
+                "type": "add_torrent",
+                "url": "C:\\Users\\test\\ubuntu.torrent"
+            }),
+            &bridge,
+        );
+        assert_eq!(local_resp["ok"], true);
+
+        let cmds = bridge.drain();
+        assert_eq!(cmds.len(), 3);
+        match &cmds[0] {
+            IpcCommand::AddDownload {
+                url,
+                filename,
+                kind,
+                ..
+            } => {
+                assert!(url.starts_with("magnet:?"));
+                assert!(filename.is_none());
+                assert_eq!(*kind, DownloadKind::Torrent);
+            }
+            _ => panic!("Expected AddDownload for magnet"),
+        }
+        match &cmds[1] {
+            IpcCommand::AddDownload {
+                url,
+                filename,
+                headers,
+                kind,
+            } => {
+                assert_eq!(url, "https://tracker.example.com/download/release.torrent");
+                assert!(filename.is_none());
+                assert_eq!(headers.get("Cookie").map(String::as_str), Some("sid=abc"));
+                assert_eq!(*kind, DownloadKind::Torrent);
+            }
+            _ => panic!("Expected AddDownload for .torrent URL"),
+        }
+        match &cmds[2] {
+            IpcCommand::AddDownload { url, kind, .. } => {
+                assert_eq!(url, "C:\\Users\\test\\ubuntu.torrent");
+                assert_eq!(*kind, DownloadKind::Torrent);
+            }
+            _ => panic!("Expected AddDownload for local .torrent"),
         }
     }
 }

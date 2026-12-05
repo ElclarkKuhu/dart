@@ -1,15 +1,19 @@
 use crate::platform::bring_window_to_front_once;
 use crate::ui::canvas_widgets::{segment_map_bar, sparkline_scale_max, speed_sparkline};
 use crate::ui::format::{
-    format_bitrate, format_bytes, format_eta, format_percent, format_speed, format_speed_dual,
+    format_bitrate, format_bytes, format_eta, format_percent, format_ratio, format_speed,
+    format_speed_dual,
 };
 use crate::ui::icons::{
     ICON_ACTIVITY, ICON_CHECK, ICON_CHECK_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE,
-    ICON_COPY, ICON_EXTERNAL_LINK, ICON_FOLDER_OPEN, ICON_GLOBE, ICON_PAUSE, ICON_TRIANGLE_ALERT,
-    btn_icon, file_type_icon, ui_icon,
+    ICON_COPY, ICON_EXTERNAL_LINK, ICON_FILE, ICON_FOLDER_OPEN, ICON_GLOBE, ICON_PAUSE,
+    ICON_TRIANGLE_ALERT, btn_icon, file_type_icon, ui_icon,
 };
 use crate::ui::theme::hex;
-use dart_engine::{DownloadId, DownloadManager, DownloadSnapshot, DownloadStatus, WorkerState};
+use dart_engine::{
+    DownloadId, DownloadKind, DownloadManager, DownloadSnapshot, DownloadStatus, SeedingPolicy,
+    WorkerState,
+};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -53,6 +57,7 @@ pub fn open_progress_dialog(id: DownloadId, manager: Arc<DownloadManager>, cx: &
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DialogTab {
     Workers,
+    Files,
     SpeedLimit,
     Details,
 }
@@ -88,6 +93,7 @@ pub struct ProgressDialog {
     disp_downloaded: u64,
     disp_total: Option<u64>,
     disp_speed_bps: u64,
+    disp_upload_speed_bps: u64,
     disp_avg_speed_bps: u64,
     disp_peak_bps: u64,
     disp_worker_speeds: Vec<(u32, u64)>,
@@ -166,9 +172,17 @@ impl ProgressDialog {
         .detach();
 
         let now = Instant::now();
+        let is_torrent = snap
+            .as_ref()
+            .is_some_and(|s| s.kind == DownloadKind::Torrent);
         let disp_downloaded = snap.as_ref().map(|s| s.downloaded_bytes).unwrap_or(0);
         let disp_total = snap.as_ref().and_then(|s| s.total_bytes);
         let disp_speed_bps = snap.as_ref().map(|s| s.instant_speed_bps).unwrap_or(0);
+        let disp_upload_speed_bps = snap
+            .as_ref()
+            .and_then(|s| s.torrent.as_ref())
+            .map(|t| t.upload_speed_bps)
+            .unwrap_or(0);
         let disp_avg_speed_bps = snap.as_ref().map(|s| s.avg_speed_bps).unwrap_or(0);
         let disp_peak_bps = snap
             .as_ref()
@@ -196,6 +210,7 @@ impl ProgressDialog {
             disp_downloaded,
             disp_total,
             disp_speed_bps,
+            disp_upload_speed_bps,
             disp_avg_speed_bps,
             disp_peak_bps,
             disp_worker_speeds,
@@ -203,7 +218,11 @@ impl ProgressDialog {
             last_counter_tick: now,
             last_speed_tick: now,
             last_eta_tick: now,
-            tab: DialogTab::Workers,
+            tab: if is_torrent {
+                DialogTab::Files
+            } else {
+                DialogTab::Workers
+            },
             compact: false,
             expanded_height: px(570.0),
             completion_action,
@@ -237,6 +256,9 @@ impl ProgressDialog {
 
         if status_changed || now.duration_since(self.last_speed_tick) >= Duration::from_millis(100) {
             self.disp_speed_bps = smooth_speed(self.disp_speed_bps, s.instant_speed_bps, status_changed);
+            let raw_up = s.torrent.as_ref().map(|t| t.upload_speed_bps).unwrap_or(0);
+            self.disp_upload_speed_bps =
+                smooth_speed(self.disp_upload_speed_bps, raw_up, status_changed);
             self.disp_avg_speed_bps = s.avg_speed_bps;
             self.disp_peak_bps = s.speed_history.iter().copied().max().unwrap_or(0);
             self.disp_worker_speeds = s
@@ -329,14 +351,17 @@ impl Render for ProgressDialog {
             return div().size_full().bg(bg).into_any_element();
         };
 
+        let is_torrent = snap.kind == DownloadKind::Torrent;
         let is_active = snap.status.is_active();
         let is_completed = snap.status == DownloadStatus::Completed;
-        let bar_pct = if is_completed {
+        let is_seeding = snap.status == DownloadStatus::Seeding;
+        let is_done_or_seeding = is_completed || is_seeding;
+        let bar_pct = if is_done_or_seeding {
             100.0
         } else {
             format_percent(snap.downloaded_bytes, snap.total_bytes)
         };
-        let pct = if is_completed {
+        let pct = if is_done_or_seeding {
             100.0
         } else {
             format_percent(self.disp_downloaded, self.disp_total)
@@ -344,6 +369,11 @@ impl Render for ProgressDialog {
 
         let live_title = match &snap.status {
             DownloadStatus::Completed => format!("Done - {} - Dart", snap.filename),
+            DownloadStatus::Seeding => format!(
+                "Seeding (↑ {}) - {} - Dart",
+                format_speed(self.disp_upload_speed_bps),
+                snap.filename
+            ),
             DownloadStatus::Paused => format!("Paused ({pct:.1}%) - {} - Dart", snap.filename),
             DownloadStatus::Failed(_) => format!("Failed - {} - Dart", snap.filename),
             DownloadStatus::Downloading | DownloadStatus::Probing | DownloadStatus::Muxing => {
@@ -384,10 +414,12 @@ impl Render for ProgressDialog {
 
         let status_color = match &snap.status {
             DownloadStatus::Completed => hex(0x2EA067),
+            DownloadStatus::Seeding => hex(0x1EA896),
             DownloadStatus::Failed(_) => hex(0xDC4C46),
             DownloadStatus::Paused => hex(0xD9822B),
             _ => primary,
         };
+        let torrent_accent = hex(0x1EA896);
 
         let (ft_icon, ft_color) = file_type_icon(&snap.filename, snap.kind);
         let save_path = snap.save_path.clone();
@@ -412,10 +444,28 @@ impl Render for ProgressDialog {
         let expanded_panel = if self.compact {
             None
         } else {
-            let tab_body = match self.tab {
+            let effective_tab = if is_torrent && self.tab == DialogTab::Workers {
+                DialogTab::Files
+            } else if !is_torrent && self.tab == DialogTab::Files {
+                DialogTab::Workers
+            } else {
+                self.tab
+            };
+            let tab_body = match effective_tab {
                 DialogTab::Workers => {
                     self.render_workers_tab(&snap, dark, sidebar_bg, border_col, muted, primary)
                 }
+                DialogTab::Files => self.render_files_tab(
+                    &snap,
+                    dark,
+                    sidebar_bg,
+                    card_bg,
+                    border_col,
+                    fg,
+                    muted,
+                    primary,
+                    cx,
+                ),
                 DialogTab::SpeedLimit => self.render_speed_limit_tab(&snap, muted, cx),
                 DialogTab::Details => {
                     self.render_details_tab(&snap, elapsed_secs, muted, cx)
@@ -428,7 +478,7 @@ impl Render for ProgressDialog {
                 .unwrap_or_else(|| "Speed Limit".to_string());
 
             let tab_btn = |tab: DialogTab, label: String, count_badge: Option<usize>| {
-                let active = self.tab == tab;
+                let active = effective_tab == tab;
                 v_flex()
                     .id(SharedString::from(format!("pd-tab-{:?}", tab)))
                     .h_full()
@@ -577,11 +627,22 @@ impl Render for ProgressDialog {
                                     .border_color(border_col)
                                     .items_center()
                                     .gap_4()
-                                    .child(tab_btn(
-                                        DialogTab::Workers,
-                                        "Workers".to_string(),
-                                        Some(snap.workers.len()),
-                                    ))
+                                    .when(is_torrent, |row| {
+                                        let file_cnt =
+                                            snap.torrent.as_ref().map(|t| t.files.len());
+                                        row.child(tab_btn(
+                                            DialogTab::Files,
+                                            "Files".to_string(),
+                                            file_cnt,
+                                        ))
+                                    })
+                                    .when(!is_torrent, |row| {
+                                        row.child(tab_btn(
+                                            DialogTab::Workers,
+                                            "Workers".to_string(),
+                                            Some(snap.workers.len()),
+                                        ))
+                                    })
                                     .child(tab_btn(DialogTab::SpeedLimit, cap_tag, None))
                                     .child(tab_btn(
                                         DialogTab::Details,
@@ -719,6 +780,21 @@ impl Render for ProgressDialog {
                                             )
                                         },
                                     )
+                                    .when(is_torrent, |row| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(torrent_accent.opacity(0.14))
+                                                .border_1()
+                                                .border_color(torrent_accent.opacity(0.32))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(torrent_accent)
+                                                .child("TORRENT"),
+                                        )
+                                    })
                                     .child(
                                         h_flex()
                                             .px_2p5()
@@ -790,8 +866,42 @@ impl Render for ProgressDialog {
                                     .items_center()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("Segment Map")
-                                    .child(
+                                    .child(if is_torrent {
+                                        "Piece Map"
+                                    } else {
+                                        "Segment Map"
+                                    })
+                                    .child(if let Some(ref t) = snap.torrent {
+                                        h_flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(if is_seeding {
+                                                                torrent_accent
+                                                            } else {
+                                                                primary
+                                                            }),
+                                                    )
+                                                    .child(if t.total_pieces > 0 {
+                                                        format!(
+                                                            "{} / {} pieces ({})",
+                                                            t.completed_pieces,
+                                                            t.total_pieces,
+                                                            format_bytes(t.piece_length as u64)
+                                                        )
+                                                    } else {
+                                                        "Resolving metadata...".to_string()
+                                                    }),
+                                            )
+                                            .into_any_element()
+                                    } else {
                                         h_flex()
                                             .items_center()
                                             .gap_3()
@@ -830,8 +940,9 @@ impl Render for ProgressDialog {
                                                             .bg(hex(0xE09B32)),
                                                     )
                                                     .child("Head"),
-                                            ),
-                                    ),
+                                            )
+                                            .into_any_element()
+                                    }),
                             )
                             .child(segment_map_bar(&snap, px(8.0), dark)),
                     )
@@ -917,18 +1028,35 @@ impl Render for ProgressDialog {
                                         let _ = open::that_detached(&dir_footer);
                                     }),
                             )
-                            .when(is_completed, |this| {
+                            .when(is_completed || is_seeding, |this| {
                                 let p1 = save_path.clone();
                                 this.child(
                                     Button::new("open-file")
                                         .primary()
                                         .small()
                                         .icon(btn_icon(ICON_EXTERNAL_LINK))
-                                        .label("Open File")
+                                        .label(if is_torrent { "Open" } else { "Open File" })
                                         .on_click(move |_, _, _| {
                                             let _ = open::that_detached(&p1);
                                         }),
                                 )
+                                .when(is_seeding, |row| {
+                                    row.child(
+                                        Button::new("stop-seeding-btn")
+                                            .secondary()
+                                            .small()
+                                            .icon(btn_icon(ICON_PAUSE))
+                                            .label("Stop Seeding")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.manager.stop_seeding(this.id);
+                                                this.status_note = Some(
+                                                    "Seeding stopped — marked Completed."
+                                                        .to_string(),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("close-done-btn")
                                         .secondary()
@@ -939,7 +1067,7 @@ impl Render for ProgressDialog {
                                         }),
                                 )
                             })
-                            .when(!is_completed, |this| {
+                            .when(!is_completed && !is_seeding, |this| {
                                 this.child(if is_active {
                                     Button::new("pause-btn")
                                         .secondary()
@@ -1031,6 +1159,75 @@ impl ProgressDialog {
                 .child(div().text_xs().text_color(muted).truncate().child(sub))
         };
 
+        if let Some(ref t) = snap.torrent {
+            let is_seeding = snap.status == DownloadStatus::Seeding;
+            let is_done = snap.status == DownloadStatus::Completed;
+            let speed_hero = if is_seeding {
+                format!("↑ {}", format_speed(self.disp_upload_speed_bps))
+            } else {
+                format_speed(self.disp_speed_bps)
+            };
+            let speed_col = if is_seeding {
+                Some(hex(0x1EA896))
+            } else {
+                None
+            };
+            let speed_sub = if is_seeding {
+                format!("Uploaded {}", format_bytes(t.uploaded_bytes))
+            } else {
+                format!(
+                    "↑ {} • {}",
+                    format_speed(self.disp_upload_speed_bps),
+                    format_bytes(t.uploaded_bytes)
+                )
+            };
+
+            let (third_label, third_hero, third_sub) = if is_seeding || is_done {
+                (
+                    "Share Ratio",
+                    format_ratio(t.share_ratio),
+                    format!("Uploaded {}", format_bytes(t.uploaded_bytes)),
+                )
+            } else {
+                (
+                    "Time Left",
+                    eta_hero,
+                    format!(
+                        "Ratio {} • {}",
+                        format_ratio(t.share_ratio),
+                        format_eta(Some(elapsed_secs))
+                    ),
+                )
+            };
+
+            let pieces_sub = if t.total_pieces > 0 {
+                format!(
+                    "{} seeders • {}/{} pcs",
+                    t.seeders, t.completed_pieces, t.total_pieces
+                )
+            } else {
+                format!("{} seeders", t.seeders)
+            };
+
+            return h_flex()
+                .gap_2()
+                .child(kpi_card("Speed", speed_hero, speed_col, speed_sub))
+                .child(kpi_card(
+                    "Transferred",
+                    format!("{pct:.1}%"),
+                    Some(status_color),
+                    format!("{} / {}", format_bytes(self.disp_downloaded), total_str),
+                ))
+                .child(kpi_card(third_label, third_hero, None, third_sub))
+                .child(kpi_card(
+                    "Peers",
+                    format!("{} / {}", t.peers_connected, t.peers_total),
+                    None,
+                    pieces_sub,
+                ))
+                .into_any_element();
+        }
+
         h_flex()
             .gap_2()
             .child(kpi_card(
@@ -1057,6 +1254,211 @@ impl ProgressDialog {
                 None,
                 mode_str,
             ))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_files_tab(
+        &self,
+        snap: &DownloadSnapshot,
+        dark: bool,
+        sidebar_bg: Hsla,
+        card_bg: Hsla,
+        border_col: Hsla,
+        fg: Hsla,
+        muted: Hsla,
+        primary: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let track_bg = if dark { hex(0x2D313A) } else { hex(0xDCE1EA) };
+        let primary_fg = cx.theme().primary_foreground;
+        let files = snap
+            .torrent
+            .as_ref()
+            .map(|t| t.files.clone())
+            .unwrap_or_default();
+        let multi_file = files.len() > 1;
+        let current_selected: Vec<usize> = files
+            .iter()
+            .filter(|f| f.selected)
+            .map(|f| f.index)
+            .collect();
+
+        let rows: Vec<_> = files
+            .iter()
+            .map(|f| {
+                let file_idx = f.index;
+                let checked = f.selected;
+                let fpct = if f.length > 0 {
+                    format_percent(f.downloaded_bytes, Some(f.length))
+                } else if checked {
+                    100.0
+                } else {
+                    0.0
+                };
+                let bar_col = if !checked {
+                    muted.opacity(0.4)
+                } else if fpct >= 99.95 {
+                    hex(0x2EA067)
+                } else {
+                    primary
+                };
+                let sel_snapshot = current_selected.clone();
+
+                h_flex()
+                    .id(SharedString::from(format!("pd-tf-{file_idx}")))
+                    .h(px(24.0))
+                    .items_center()
+                    .text_xs()
+                    .gap_2()
+                    .when(multi_file, |r| {
+                        r.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            let mut next = sel_snapshot.clone();
+                            if checked {
+                                if next.len() <= 1 {
+                                    this.status_note = Some(
+                                        "At least one torrent file must remain selected."
+                                            .to_string(),
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
+                                next.retain(|&i| i != file_idx);
+                            } else if !next.contains(&file_idx) {
+                                next.push(file_idx);
+                                next.sort_unstable();
+                            }
+                            match this.manager.update_torrent_files(this.id, next) {
+                                Ok(()) => {
+                                    this.status_note = Some("Updated torrent file selection.".to_string());
+                                }
+                                Err(e) => {
+                                    this.status_note = Some(format!("File selection error: {e}"));
+                                }
+                            }
+                            cx.notify();
+                        }))
+                    })
+                    .child(
+                        div()
+                            .size(px(13.0))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if checked { primary } else { border_col })
+                            .bg(if checked { primary } else { card_bg })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .when(checked, |b| {
+                                b.child(ui_icon(ICON_CHECK, 9.0, primary_fg))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(if checked { fg } else { muted })
+                            .truncate()
+                            .child(f.path.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .w(px(106.0))
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(4.0))
+                                    .rounded_full()
+                                    .bg(track_bg)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(fpct / 100.0))
+                                            .bg(bar_col),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .font_family("Consolas")
+                                    .text_color(muted)
+                                    .text_right()
+                                    .child(format!("{fpct:.0}%")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(132.0))
+                            .font_family("Consolas")
+                            .text_color(muted)
+                            .text_right()
+                            .truncate()
+                            .child(format!(
+                                "{} / {}",
+                                format_bytes(f.downloaded_bytes),
+                                format_bytes(f.length)
+                            )),
+                    )
+            })
+            .collect();
+
+        let body: AnyElement = if rows.is_empty() {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .px_4()
+                .child(ui_icon(ICON_FILE, 20.0, muted.opacity(0.75)))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Waiting for torrent metadata..."),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("File list and per-file progress will appear once peers send metadata."),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id("pd-files-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .px_3()
+                .py_1()
+                .child(v_flex().gap_0p5().children(rows))
+                .into_any_element()
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .h(px(24.0))
+                    .px_3()
+                    .bg(sidebar_bg.opacity(0.4))
+                    .border_b_1()
+                    .border_color(border_col)
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(div().flex_1().child("File"))
+                    .child(div().w(px(106.0)).child("Progress"))
+                    .child(div().w(px(132.0)).text_right().child("Size")),
+            )
+            .child(body)
             .into_any_element()
     }
 
@@ -1365,6 +1767,151 @@ impl ProgressDialog {
             .as_ref()
             .and_then(|s| s.format_rtt_detailed())
             .unwrap_or_else(|| "—".to_string());
+
+        if let Some(ref t) = snap.torrent {
+            let cur_override = t.seeding_policy_override;
+            let policy_opts: Vec<(Option<SeedingPolicy>, &'static str)> = vec![
+                (None, "Default"),
+                (Some(SeedingPolicy::PauseOnComplete), "Auto-pause"),
+                (Some(SeedingPolicy::KeepSeeding), "Keep seeding"),
+                (Some(SeedingPolicy::SeedToRatio(1.0)), "Ratio 1.0"),
+                (Some(SeedingPolicy::SeedToRatio(2.0)), "Ratio 2.0"),
+            ];
+            let policy_btns: Vec<_> = policy_opts
+                .into_iter()
+                .enumerate()
+                .map(|(i, (pol, lbl))| {
+                    let active = cur_override == pol;
+                    Button::new(SharedString::from(format!("pd-seed-pol-{i}")))
+                        .xsmall()
+                        .with_variant(if active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(lbl)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.manager.set_torrent_seeding_policy(this.id, pol);
+                            this.status_note = Some(match pol {
+                                Some(p) => format!("Seeding policy: {}", p.label()),
+                                None => "Seeding policy: Global default".to_string(),
+                            });
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+            let hash_str = if t.info_hash.is_empty() {
+                "Pending metadata".to_string()
+            } else if t.is_private {
+                format!("{} (Private)", t.info_hash)
+            } else {
+                t.info_hash.clone()
+            };
+            let pieces_str = if t.total_pieces > 0 {
+                format!(
+                    "{} / {} pieces ({})",
+                    t.completed_pieces,
+                    t.total_pieces,
+                    format_bytes(t.piece_length as u64)
+                )
+            } else {
+                "Pending metadata".to_string()
+            };
+
+            return div()
+                .id("pd-details-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .text_xs()
+                                .child(div().w(px(86.0)).text_color(muted).child("Save to"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family("Consolas")
+                                        .truncate()
+                                        .child(snap.save_path.display().to_string()),
+                                )
+                                .child(
+                                    Button::new("det-open-folder-inline")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(btn_icon(ICON_FOLDER_OPEN))
+                                        .tooltip("Open Destination Folder")
+                                        .on_click(move |_, _, _| {
+                                            let _ = open::that_detached(&dir);
+                                        }),
+                                ),
+                        )
+                        .child(detail_kv("Source", snap.url.clone(), muted))
+                        .child(detail_kv("Info Hash", hash_str, muted))
+                        .child(detail_kv(
+                            "Swarm",
+                            format!(
+                                "{} connected / {} total peers • {} seeders",
+                                t.peers_connected, t.peers_total, t.seeders
+                            ),
+                            muted,
+                        ))
+                        .child(detail_kv(
+                            "Upload",
+                            format!(
+                                "↑ {} • {} uploaded • Ratio {}",
+                                format_speed(self.disp_upload_speed_bps),
+                                format_bytes(t.uploaded_bytes),
+                                format_ratio(t.share_ratio)
+                            ),
+                            muted,
+                        ))
+                        .child(detail_kv(
+                            "Pieces",
+                            format!(
+                                "{} • Elapsed {}",
+                                pieces_str,
+                                format_eta(Some(elapsed_secs))
+                            ),
+                            muted,
+                        ))
+                        .child(
+                            h_flex()
+                                .pt_1()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(86.0))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Seeding"),
+                                )
+                                .child(h_flex().gap_1p5().flex_wrap().children(policy_btns)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(86.0))
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("On completion"),
+                                )
+                                .child(h_flex().gap_1p5().flex_wrap().children(comp_btns)),
+                        ),
+                )
+                .into_any_element();
+        }
 
         div()
             .id("pd-details-scroll")

@@ -26,6 +26,7 @@ dirs.workspace = true
 percent-encoding.workspace = true
 parking_lot.workspace = true
 zip.workspace = true
+librqbit.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

@@ -4,14 +4,14 @@ use crate::platform::{
 };
 use crate::ui::format::format_bytes;
 use crate::ui::icons::{
-    ICON_CHECK, ICON_DOWNLOAD, ICON_EXTERNAL_LINK, ICON_FOLDER_OPEN, ICON_GAUGE, ICON_GLOBE,
-    ICON_HARD_DRIVE, ICON_ROTATE_CW, ICON_SLIDERS, btn_icon, ui_icon,
+    ICON_ACTIVITY, ICON_CHECK, ICON_DOWNLOAD, ICON_EXTERNAL_LINK, ICON_FOLDER_OPEN, ICON_GAUGE,
+    ICON_GLOBE, ICON_HARD_DRIVE, ICON_ROTATE_CW, ICON_SLIDERS, btn_icon, ui_icon,
 };
 use crate::ui::theme::{apply_native_theme, hex};
 use crate::updater_state::{AppUpdater, UiUpdateStatus};
 use dart_engine::updater::{current_build_summary, current_install_dir, is_install_dir_writable};
 use dart_engine::{
-    DownloadManager, EngineSettings, UpdateChannel, UserAgentMode, default_data_dir,
+    DownloadManager, EngineSettings, SeedingPolicy, UpdateChannel, UserAgentMode, default_data_dir,
 };
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -30,6 +30,7 @@ use std::time::Duration;
 pub enum SettingsSection {
     General,
     Engine,
+    Torrents,
     Network,
     System,
     Updates,
@@ -40,6 +41,7 @@ impl SettingsSection {
         match self {
             Self::General => "General",
             Self::Engine => "Engine & Speed",
+            Self::Torrents => "BitTorrent",
             Self::Network => "Network & Proxy",
             Self::System => "System & Browser",
             Self::Updates => "Updates",
@@ -50,9 +52,35 @@ impl SettingsSection {
         match self {
             Self::General => ICON_SLIDERS,
             Self::Engine => ICON_GAUGE,
+            Self::Torrents => ICON_ACTIVITY,
             Self::Network => ICON_GLOBE,
             Self::System => ICON_HARD_DRIVE,
             Self::Updates => ICON_ROTATE_CW,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedingMode {
+    PauseOnComplete,
+    KeepSeeding,
+    SeedToRatio,
+}
+
+impl SeedingMode {
+    fn from_policy(policy: SeedingPolicy) -> (Self, f64) {
+        match policy {
+            SeedingPolicy::PauseOnComplete => (Self::PauseOnComplete, 1.5),
+            SeedingPolicy::KeepSeeding => (Self::KeepSeeding, 1.5),
+            SeedingPolicy::SeedToRatio(r) => (Self::SeedToRatio, if r > 0.0 { r } else { 1.0 }),
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::PauseOnComplete => "Auto-pause on complete",
+            Self::KeepSeeding => "Keep seeding",
+            Self::SeedToRatio => "Seed to ratio",
         }
     }
 }
@@ -129,6 +157,10 @@ pub struct SettingsWindow {
     proxy_input: Entity<InputState>,
     timeout_input: Entity<InputState>,
     ext_id_input: Entity<InputState>,
+    torrent_dl_limit_input: Entity<InputState>,
+    torrent_ul_limit_input: Entity<InputState>,
+    torrent_ratio_input: Entity<InputState>,
+    torrent_port_input: Entity<InputState>,
 
     auto_open: bool,
     auto_close: bool,
@@ -142,6 +174,9 @@ pub struct SettingsWindow {
     update_channel: UpdateChannel,
     ua_mode: UserAgentMode,
     dark_mode: bool,
+    torrent_seeding_mode: SeedingMode,
+    torrent_enable_dht: bool,
+    torrent_enable_utp: bool,
 
     native_host_ok: bool,
     ffmpeg_ok: bool,
@@ -189,6 +224,35 @@ impl SettingsWindow {
             InputState::new(window, cx)
                 .placeholder("Optional extra Extension ID (blank = default Dart extension)")
         });
+        let (torrent_seeding_mode, init_ratio) = SeedingMode::from_policy(s.torrent_seeding_policy);
+        let torrent_dl_limit_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0 = Unlimited")
+                .default_value(
+                    s.torrent_download_limit_bps
+                        .map(|b| (b / 1024).to_string())
+                        .unwrap_or_else(|| "0".to_string()),
+                )
+        });
+        let torrent_ul_limit_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0 = Unlimited")
+                .default_value(
+                    s.torrent_upload_limit_bps
+                        .map(|b| (b / 1024).to_string())
+                        .unwrap_or_else(|| "0".to_string()),
+                )
+        });
+        let torrent_ratio_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. 1.5")
+                .default_value(format!("{init_ratio:.2}"))
+        });
+        let torrent_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0 = Auto")
+                .default_value(s.torrent_listen_port.to_string())
+        });
 
         let last_updater_rev = updater.revision();
         cx.spawn(async move |this, cx| {
@@ -222,6 +286,10 @@ impl SettingsWindow {
             proxy_input,
             timeout_input,
             ext_id_input,
+            torrent_dl_limit_input,
+            torrent_ul_limit_input,
+            torrent_ratio_input,
+            torrent_port_input,
             auto_open: s.auto_open_progress_dialog,
             auto_close: s.auto_close_progress_dialog,
             minimize_tray: s.minimize_to_tray,
@@ -234,6 +302,9 @@ impl SettingsWindow {
             update_channel: s.update_channel,
             ua_mode: s.user_agent_mode,
             dark_mode: s.dark_mode,
+            torrent_seeding_mode,
+            torrent_enable_dht: s.torrent_enable_dht,
+            torrent_enable_utp: s.torrent_enable_utp,
             native_host_ok: is_native_host_registered(),
             ffmpeg_ok: is_ffmpeg_available(),
             note: None,
@@ -258,6 +329,10 @@ impl SettingsWindow {
         self.update_channel = s.update_channel;
         self.ua_mode = s.user_agent_mode;
         self.dark_mode = s.dark_mode;
+        let (seed_mode, seed_ratio) = SeedingMode::from_policy(s.torrent_seeding_policy);
+        self.torrent_seeding_mode = seed_mode;
+        self.torrent_enable_dht = s.torrent_enable_dht;
+        self.torrent_enable_utp = s.torrent_enable_utp;
 
         self.dir_input.update(cx, |st, cx| {
             st.set_value(s.default_save_dir.to_string_lossy().to_string(), window, cx)
@@ -285,6 +360,30 @@ impl SettingsWindow {
         });
         self.timeout_input.update(cx, |st, cx| {
             st.set_value(s.connect_timeout_secs.to_string(), window, cx)
+        });
+        self.torrent_dl_limit_input.update(cx, |st, cx| {
+            st.set_value(
+                s.torrent_download_limit_bps
+                    .map(|b| (b / 1024).to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+                window,
+                cx,
+            )
+        });
+        self.torrent_ul_limit_input.update(cx, |st, cx| {
+            st.set_value(
+                s.torrent_upload_limit_bps
+                    .map(|b| (b / 1024).to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+                window,
+                cx,
+            )
+        });
+        self.torrent_ratio_input.update(cx, |st, cx| {
+            st.set_value(format!("{seed_ratio:.2}"), window, cx)
+        });
+        self.torrent_port_input.update(cx, |st, cx| {
+            st.set_value(s.torrent_listen_port.to_string(), window, cx)
         });
     }
 
@@ -341,6 +440,56 @@ impl SettingsWindow {
             .clamp(5, 120);
         let proxy_url = Some(self.proxy_input.read(cx).value().trim().to_string())
             .filter(|s| !s.is_empty());
+        let torrent_dl_kbps = self
+            .torrent_dl_limit_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0);
+        let torrent_download_limit_bps = if torrent_dl_kbps == 0 {
+            None
+        } else {
+            Some(torrent_dl_kbps * 1024)
+        };
+        let torrent_ul_kbps = self
+            .torrent_ul_limit_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0);
+        let torrent_upload_limit_bps = if torrent_ul_kbps == 0 {
+            None
+        } else {
+            Some(torrent_ul_kbps * 1024)
+        };
+        let torrent_seeding_policy = match self.torrent_seeding_mode {
+            SeedingMode::PauseOnComplete => SeedingPolicy::PauseOnComplete,
+            SeedingMode::KeepSeeding => SeedingPolicy::KeepSeeding,
+            SeedingMode::SeedToRatio => {
+                let raw_ratio = self
+                    .torrent_ratio_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<f64>()
+                    .unwrap_or(1.5);
+                let ratio = if raw_ratio.is_finite() {
+                    raw_ratio.clamp(0.05, 100.0)
+                } else {
+                    1.5
+                };
+                SeedingPolicy::SeedToRatio(ratio)
+            }
+        };
+        let torrent_listen_port = self
+            .torrent_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(0);
 
         if let Err(e) = set_auto_start_enabled(self.auto_start) {
             self.note = Some(format!("Startup registry error: {e}"));
@@ -365,6 +514,12 @@ impl SettingsWindow {
             auto_verify_checksum: self.auto_verify,
             auto_check_updates: self.auto_check_updates,
             update_channel: self.update_channel,
+            torrent_seeding_policy,
+            torrent_download_limit_bps,
+            torrent_upload_limit_bps,
+            torrent_enable_dht: self.torrent_enable_dht,
+            torrent_enable_utp: self.torrent_enable_utp,
+            torrent_listen_port,
         };
 
         match self.manager.update_settings(new_settings) {
@@ -403,6 +558,7 @@ impl Render for SettingsWindow {
         let sections = [
             SettingsSection::General,
             SettingsSection::Engine,
+            SettingsSection::Torrents,
             SettingsSection::Network,
             SettingsSection::System,
             SettingsSection::Updates,
@@ -895,6 +1051,339 @@ impl SettingsWindow {
                             cx.notify();
                         }),
                     ))
+                    .into_any_element()
+            }
+
+            SettingsSection::Torrents => {
+                let dl_cur = self
+                    .torrent_dl_limit_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(u64::MAX);
+                let ul_cur = self
+                    .torrent_ul_limit_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(u64::MAX);
+                let ratio_cur = self
+                    .torrent_ratio_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<f64>()
+                    .unwrap_or(-1.0);
+
+                let policy_buttons: Vec<_> = [
+                    SeedingMode::PauseOnComplete,
+                    SeedingMode::KeepSeeding,
+                    SeedingMode::SeedToRatio,
+                ]
+                .into_iter()
+                .map(|m| {
+                    Button::new(SharedString::from(format!("tor-seed-{:?}", m)))
+                        .small()
+                        .with_variant(if self.torrent_seeding_mode == m {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(m.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.torrent_seeding_mode = m;
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+                let ratio_presets: Vec<_> = [0.5f64, 1.0, 1.5, 2.0, 5.0]
+                    .into_iter()
+                    .map(|r| {
+                        let active = (ratio_cur - r).abs() < 0.01;
+                        Button::new(SharedString::from(format!("tor-ratio-{}", (r * 10.0) as u32)))
+                            .xsmall()
+                            .with_variant(if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .label(format!("{r:.1}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.torrent_ratio_input.update(cx, |st, cx| {
+                                    st.set_value(format!("{r:.2}"), window, cx)
+                                });
+                                cx.notify();
+                            }))
+                    })
+                    .collect();
+
+                let ul_presets: Vec<_> = [
+                    (0u64, "Unlimited"),
+                    (512, "512 KB/s"),
+                    (1024, "1 MB/s"),
+                    (2048, "2 MB/s"),
+                    (5120, "5 MB/s"),
+                    (10240, "10 MB/s"),
+                ]
+                .into_iter()
+                .map(|(kbps, lbl)| {
+                    Button::new(SharedString::from(format!("tor-ul-{kbps}")))
+                        .xsmall()
+                        .with_variant(if ul_cur == kbps {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(lbl)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.torrent_ul_limit_input
+                                .update(cx, |st, cx| st.set_value(kbps.to_string(), window, cx));
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+                let dl_presets: Vec<_> = [
+                    (0u64, "Unlimited"),
+                    (5120, "5 MB/s"),
+                    (10240, "10 MB/s"),
+                    (25600, "25 MB/s"),
+                    (51200, "50 MB/s"),
+                ]
+                .into_iter()
+                .map(|(kbps, lbl)| {
+                    Button::new(SharedString::from(format!("tor-dl-{kbps}")))
+                        .xsmall()
+                        .with_variant(if dl_cur == kbps {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(lbl)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.torrent_dl_limit_input
+                                .update(cx, |st, cx| st.set_value(kbps.to_string(), window, cx));
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+                let policy_desc = match self.torrent_seeding_mode {
+                    SeedingMode::PauseOnComplete => {
+                        "Stop uploading automatically as soon as all selected files finish verifying."
+                    }
+                    SeedingMode::KeepSeeding => {
+                        "Continue seeding to peers after completion until manually paused or stopped."
+                    }
+                    SeedingMode::SeedToRatio => {
+                        "Continue seeding until the uploaded-to-downloaded share ratio reaches your target."
+                    }
+                };
+
+                v_flex()
+                    .gap_3()
+                    .child(section_heading("BitTorrent", muted))
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Seeding Policy"),
+                            )
+                            .child(h_flex().gap_1p5().flex_wrap().children(policy_buttons))
+                            .child(div().text_xs().text_color(muted).child(policy_desc))
+                            .when(self.torrent_seeding_mode == SeedingMode::SeedToRatio, |card| {
+                                card.child(
+                                    h_flex()
+                                        .pt_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child("Target Ratio:"),
+                                        )
+                                        .children(ratio_presets)
+                                        .child(
+                                            div()
+                                                .w(px(72.0))
+                                                .child(Input::new(&self.torrent_ratio_input).xsmall()),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2p5()
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Upload Speed Limit (KB/s, 0 = Unlimited)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family("Consolas")
+                                                    .text_color(muted)
+                                                    .child(if ul_cur == 0 || ul_cur == u64::MAX {
+                                                        "Unlimited".to_string()
+                                                    } else {
+                                                        format!("{}/s", format_bytes(ul_cur * 1024))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .children(ul_presets)
+                                            .child(
+                                                div()
+                                                    .w(px(78.0))
+                                                    .child(Input::new(&self.torrent_ul_limit_input).xsmall()),
+                                            ),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Download Speed Limit (KB/s, 0 = Unlimited)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family("Consolas")
+                                                    .text_color(muted)
+                                                    .child(if dl_cur == 0 || dl_cur == u64::MAX {
+                                                        "Unlimited".to_string()
+                                                    } else {
+                                                        format!("{}/s", format_bytes(dl_cur * 1024))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .children(dl_presets)
+                                            .child(
+                                                div()
+                                                    .w(px(78.0))
+                                                    .child(Input::new(&self.torrent_dl_limit_input).xsmall()),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(setting_switch_row(
+                        "sw-tor-dht",
+                        "Enable DHT (Distributed Hash Table)",
+                        "Discover peers for magnet links and trackerless torrents without a central tracker",
+                        self.torrent_enable_dht,
+                        card_bg,
+                        border_col,
+                        muted,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.torrent_enable_dht = *checked;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(setting_switch_row(
+                        "sw-tor-utp",
+                        "Enable uTP (Micro Transport Protocol)",
+                        "Use UDP-based congestion-friendly peer connections alongside TCP",
+                        self.torrent_enable_utp,
+                        card_bg,
+                        border_col,
+                        muted,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.torrent_enable_utp = *checked;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Incoming Listen Port (0 = Auto)"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new("tor-port-auto")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("Auto (0)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.torrent_port_input.update(cx, |st, cx| {
+                                                            st.set_value("0", window, cx)
+                                                        });
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(90.0))
+                                                    .child(Input::new(&self.torrent_port_input).xsmall()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("Port used for incoming peer connections (0 picks an available port automatically)."),
+                            ),
+                    )
                     .into_any_element()
             }
 

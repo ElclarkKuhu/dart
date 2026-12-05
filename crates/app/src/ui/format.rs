@@ -84,6 +84,16 @@ pub fn format_percent(downloaded: u64, total: Option<u64>) -> f32 {
     }
 }
 
+pub fn format_ratio(ratio: f64) -> String {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        "0.00".to_string()
+    } else if ratio >= 100.0 {
+        format!("{ratio:.0}")
+    } else {
+        format!("{ratio:.2}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +113,9 @@ mod tests {
             format_speed_dual(12_500_000),
             "11.9 MB/s (100.0 Mbps)"
         );
+        assert_eq!(format_ratio(0.0), "0.00");
+        assert_eq!(format_ratio(f64::NAN), "0.00");
+        assert_eq!(format_ratio(1.254), "1.25");
+        assert_eq!(format_ratio(120.4), "120");
     }
 }

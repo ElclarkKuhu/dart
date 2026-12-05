@@ -514,3 +514,190 @@ async fn probe_and_download_capture_server_rtt_and_cdn_pop() {
     assert_eq!(snap_info.location.as_deref(), Some("Singapore"));
     assert_eq!(std::fs::read(&done.save_path).unwrap(), *data);
 }
+
+fn build_test_torrent_bytes(name: &str, files: &[(&[&str], u64)], piece_length: u32) -> Vec<u8> {
+    fn write_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(format!("{}:{}", s.len(), s).as_bytes());
+    }
+
+    let total_len: u64 = files.iter().map(|(_, l)| *l).sum();
+    let total_pieces = total_len.div_ceil(piece_length as u64) as usize;
+    let pieces = vec![0x5Au8; total_pieces * 20];
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"d");
+    write_str(&mut buf, "announce");
+    write_str(&mut buf, "http://127.0.0.1:6969/announce");
+    write_str(&mut buf, "info");
+    buf.extend_from_slice(b"d");
+    if files.len() == 1 && files[0].0.len() == 1 {
+        write_str(&mut buf, "length");
+        buf.extend_from_slice(format!("i{}e", files[0].1).as_bytes());
+    } else {
+        write_str(&mut buf, "files");
+        buf.extend_from_slice(b"l");
+        for (parts, len) in files {
+            buf.extend_from_slice(b"d");
+            write_str(&mut buf, "length");
+            buf.extend_from_slice(format!("i{len}e").as_bytes());
+            write_str(&mut buf, "path");
+            buf.extend_from_slice(b"l");
+            for p in *parts {
+                write_str(&mut buf, p);
+            }
+            buf.extend_from_slice(b"ee");
+        }
+        buf.extend_from_slice(b"e");
+    }
+    write_str(&mut buf, "name");
+    write_str(&mut buf, name);
+    write_str(&mut buf, "piece length");
+    buf.extend_from_slice(format!("i{piece_length}e").as_bytes());
+    write_str(&mut buf, "pieces");
+    buf.extend_from_slice(format!("{}:", pieces.len()).as_bytes());
+    buf.extend_from_slice(&pieces);
+    buf.extend_from_slice(b"ee");
+    buf
+}
+
+#[tokio::test]
+async fn torrent_local_file_detection_selection_and_state_persistence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let torrent_path = tmp.path().join("release_pack.torrent");
+    let bytes = build_test_torrent_bytes(
+        "ReleasePack",
+        &[
+            (&["README.md"], 2_048),
+            (&["images", "disk.iso"], 131_072),
+            (&["checksums.txt"], 512),
+        ],
+        16_384,
+    );
+    std::fs::write(&torrent_path, &bytes).unwrap();
+
+    // Offline synchronous file probe
+    let probe = DownloadManager::probe_torrent_file(&torrent_path).unwrap();
+    assert_eq!(probe.name, "ReleasePack");
+    assert_eq!(probe.files.len(), 3);
+    assert_eq!(probe.total_bytes, 2_048 + 131_072 + 512);
+    assert_eq!(probe.info_hash.len(), 40);
+
+    let mgr = DownloadManager::new_with_data_dir(tokio::runtime::Handle::current(), state_dir.clone());
+
+    let mut req = DownloadRequest::new(
+        torrent_path.to_string_lossy().to_string(),
+        tmp.path().join("downloads"),
+    );
+    req.auto_start = false;
+    req.selected_files = Some(vec![0, 2]);
+    req.seeding_policy = Some(dart_engine::SeedingPolicy::SeedToRatio(2.0));
+    req.upload_speed_limit_bps = Some(256 * 1024);
+
+    let id = mgr.add_download(req);
+    let snap = mgr.get_snapshot(id).unwrap();
+    assert_eq!(snap.kind, DownloadKind::Torrent);
+    assert_eq!(snap.status, DownloadStatus::Paused);
+    assert_eq!(snap.filename, "ReleasePack");
+    assert_eq!(snap.total_bytes, Some(2_048 + 512));
+    assert!(snap.resumable);
+    let t = snap.torrent.as_ref().expect("torrent metadata present");
+    assert_eq!(t.info_hash, probe.info_hash);
+    assert_eq!(t.selected_files.as_deref(), Some(&[0usize, 2][..]));
+    assert_eq!(
+        t.seeding_policy_override,
+        Some(dart_engine::SeedingPolicy::SeedToRatio(2.0))
+    );
+    assert!(t.files[0].selected);
+    assert!(!t.files[1].selected);
+    assert!(t.files[2].selected);
+
+    // Update file selection & seeding policy
+    mgr.update_torrent_files(id, vec![1]).unwrap();
+    mgr.stop_seeding(id);
+    let updated = mgr.get_snapshot(id).unwrap();
+    let ut = updated.torrent.as_ref().unwrap();
+    assert_eq!(ut.selected_files.as_deref(), Some(&[1usize][..]));
+    assert!(!ut.files[0].selected);
+    assert!(ut.files[1].selected);
+    assert_eq!(
+        ut.seeding_policy_override,
+        Some(dart_engine::SeedingPolicy::PauseOnComplete)
+    );
+
+    // Verify magnet auto-detection & infohash pre-population
+    let mut mag_req = DownloadRequest::new(
+        "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel+Movie",
+        tmp.path().join("downloads"),
+    );
+    mag_req.auto_start = false;
+    let mag_id = mgr.add_download(mag_req);
+    let mag_snap = mgr.get_snapshot(mag_id).unwrap();
+    assert_eq!(mag_snap.kind, DownloadKind::Torrent);
+    assert_eq!(mag_snap.filename, "Sintel Movie");
+    assert_eq!(
+        mag_snap.torrent.as_ref().unwrap().info_hash,
+        "08ada5a7a6183aae1e09d831df6748d566095a10"
+    );
+
+    // Reload DownloadManager from persisted state.json and confirm both torrents survive cleanly
+    drop(mgr);
+    let mgr2 = DownloadManager::new_with_data_dir(tokio::runtime::Handle::current(), state_dir);
+    let reloaded = mgr2.get_snapshot(id).unwrap();
+    assert_eq!(reloaded.kind, DownloadKind::Torrent);
+    assert_eq!(reloaded.torrent.as_ref().unwrap().info_hash, probe.info_hash);
+    assert_eq!(
+        reloaded.torrent.as_ref().unwrap().selected_files.as_deref(),
+        Some(&[1usize][..])
+    );
+    let reloaded_mag = mgr2.get_snapshot(mag_id).unwrap();
+    assert_eq!(reloaded_mag.kind, DownloadKind::Torrent);
+    assert_eq!(reloaded_mag.filename, "Sintel Movie");
+}
+
+#[tokio::test]
+async fn torrent_http_url_probe_forwards_custom_headers_offline() {
+    let torrent_bytes = Arc::new(build_test_torrent_bytes(
+        "private-archive.tar.gz",
+        &[(&["private-archive.tar.gz"], 65_536)],
+        16_384,
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_bytes = Arc::clone(&torrent_bytes);
+
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            if let Some(req) = read_http_request(&mut stream).await {
+                if req.to_ascii_lowercase().contains("cookie: passkey=secret123") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        srv_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&srv_bytes).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = DownloadManager::new_with_data_dir(
+        tokio::runtime::Handle::current(),
+        tmp.path().join("state"),
+    );
+
+    let mut headers = HashMap::new();
+    headers.insert("Cookie".to_string(), "passkey=secret123".to_string());
+    let url = format!("http://{addr}/dl/private.torrent");
+    let probe = mgr.probe_torrent(&url, &headers).await.unwrap();
+    assert_eq!(probe.name, "private-archive.tar.gz");
+    assert_eq!(probe.total_bytes, 65_536);
+    assert_eq!(probe.files.len(), 1);
+    assert_eq!(probe.info_hash.len(), 40);
+}
