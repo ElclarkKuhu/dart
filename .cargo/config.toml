@@ -1,0 +1,5 @@
+# Statically link the MSVC C Runtime (CRT) on Windows so distributed binaries
+# (dart.exe, dart-cli.exe, dart-native-host.exe) run on clean Windows systems
+# without requiring the Visual C++ Redistributable (VCRUNTIME140.dll).
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

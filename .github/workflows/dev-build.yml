@@ -43,6 +43,27 @@ jobs:
           DART_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --workspace --release
 
+      - name: Verify static CRT linkage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+
+          foreach ($exe in @("target\release\dart.exe", "target\release\dart-cli.exe", "target\release\dart-native-host.exe")) {
+            $deps = & $dumpbin /dependents $exe
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $exe" }
+            Write-Host "=== $exe ==="
+            $deps | Out-Host
+            if ($deps -match '(?i)(VCRUNTIME|MSVCP)[0-9_]*\.dll') {
+              throw "$exe dynamically links against MSVC runtime DLL!"
+            }
+          }
+
       - name: Package dev build, installer, and manifest
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')
         shell: pwsh
