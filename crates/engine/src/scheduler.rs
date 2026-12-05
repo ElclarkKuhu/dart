@@ -696,7 +696,8 @@ async fn run_multi_socket(
         if control.is_stopping() {
             break;
         }
-        if let Some(err) = coord.fatal_error.lock().clone() {
+        let fatal = coord.fatal_error.lock().clone();
+        if let Some(err) = fatal {
             if let Some(cp_h) = checkpoint_task.take() {
                 let _ = cp_h.await;
             }
