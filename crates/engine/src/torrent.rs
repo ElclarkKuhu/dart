@@ -555,8 +555,15 @@ impl TorrentRuntime {
         let mut guard = self.slot.lock().await;
         let should_reset = match guard.as_ref() {
             Some(existing) if existing.transport_cfg != desired => {
-                let any_live = existing.session.with_torrents(|mut torrents| {
-                    torrents.any(|(_, handle)| handle.live().is_some())
+                let any_live = existing.session.with_torrents(|torrents| {
+                    let mut found = false;
+                    for (_, handle) in torrents {
+                        if handle.live().is_some() {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
                 });
                 !any_live
             }
@@ -884,6 +891,7 @@ pub async fn run_torrent_download(
         let mut snap = snapshot.write();
         snap.status = DownloadStatus::Probing;
         snap.resumable = true;
+        let per_dl = snap.speed_limit_bps;
         let t = snap.torrent.get_or_insert_with(TorrentInfo::default);
         (
             if t.info_hash.is_empty() {
@@ -892,7 +900,7 @@ pub async fn run_torrent_download(
                 Some(t.info_hash.clone())
             },
             t.selected_files.clone(),
-            snap.speed_limit_bps,
+            per_dl,
             t.upload_speed_limit_bps,
             t.uploaded_bytes,
         )
@@ -1241,6 +1249,7 @@ pub async fn run_torrent_download(
                     .as_ref()
                     .is_none_or(|sel| sel.contains(&file.index));
             }
+            let policy_override = t.seeding_policy_override;
 
             if stats.finished {
                 was_already_completed = true;
@@ -1256,8 +1265,7 @@ pub async fn run_torrent_download(
                 };
             }
 
-            t.seeding_policy_override
-                .unwrap_or_else(|| settings_getter().torrent_seeding_policy)
+            policy_override.unwrap_or_else(|| settings_getter().torrent_seeding_policy)
         };
 
         // Evaluate seeding policy once all selected files are verified
