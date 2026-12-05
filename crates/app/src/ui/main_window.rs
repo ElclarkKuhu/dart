@@ -16,7 +16,7 @@ use crate::ui::icons::{
     ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD_CHECK, ICON_TRIANGLE_ALERT, btn_icon, file_type_icon,
     ui_icon,
 };
-use crate::ui::progress_dialog::open_progress_dialog;
+use crate::ui::progress_dialog::{format_peer_transport, open_progress_dialog, peer_state_style};
 use crate::ui::settings_window::{SettingsSection, open_settings_window};
 use crate::ui::theme::hex;
 use crate::updater_state::{AppUpdater, UiUpdateStatus};
@@ -1937,78 +1937,12 @@ impl MainWindow {
             }
 
             DetailsTab::Connections => {
-                let rows: Vec<_> = snap
-                    .workers
-                    .iter()
-                    .map(|w| {
-                        let seg_pct = if w.end > w.start {
-                            (((w.current.saturating_sub(w.start)) as f64 / (w.end - w.start) as f64)
-                                * 100.0)
-                                .clamp(0.0, 100.0)
-                        } else {
-                            0.0
-                        };
-                        let dot_color = match w.state {
-                            WorkerState::Downloading => primary,
-                            WorkerState::Stealing => hex(0x38A7F5),
-                            WorkerState::Throttled | WorkerState::Retrying => hex(0xD9822B),
-                            WorkerState::Connecting => muted,
-                            WorkerState::Done => hex(0x2EA067),
-                        };
-                        let w_spd = disp
-                            .worker_speeds
-                            .iter()
-                            .find(|(wid, _)| *wid == w.id)
-                            .map(|(_, v)| *v)
-                            .unwrap_or(w.speed_bps);
-
-                        h_flex()
-                            .px_2()
-                            .py_0p5()
-                            .text_xs()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .w(px(48.0))
-                                    .items_center()
-                                    .gap_1()
-                                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
-                                    .child(format!("#{}", w.id)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .font_family("Consolas")
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(format!(
-                                        "{} – {}",
-                                        format_bytes(w.start),
-                                        format_bytes(w.end)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w(px(58.0))
-                                    .font_family("Consolas")
-                                    .text_right()
-                                    .child(format!("{seg_pct:.0}%")),
-                            )
-                            .child(div().w(px(86.0)).text_color(dot_color).child(w.state.label()))
-                            .child(
-                                div()
-                                    .w(px(160.0))
-                                    .font_family("Consolas")
-                                    .text_right()
-                                    .child(format_speed_dual(w_spd)),
-                            )
-                    })
-                    .collect();
-                let empty = rows.is_empty();
-                let torrent_swarm_msg = snap.torrent.as_ref().map(|t| {
-                    format!(
-                        "BitTorrent Swarm: {} connected / {} total peers • {} seeders • Upload ↑ {} ({} uploaded, Ratio {}) • Pieces {}/{}",
+                if let Some(ref t) = snap.torrent {
+                    let fg = cx.theme().foreground;
+                    let torrent_accent = hex(0x1EA896);
+                    let err_red = hex(0xDC4C46);
+                    let summary_text = format!(
+                        "Swarm: {} connected / {} total peers • {} seeders • ↑ {} ({} uploaded, Ratio {}) • Pieces {}/{}",
                         t.peers_connected,
                         t.peers_total,
                         t.seeders,
@@ -2017,36 +1951,317 @@ impl MainWindow {
                         format_ratio(t.share_ratio),
                         t.completed_pieces,
                         t.total_pieces,
-                    )
-                });
+                    );
 
-                div()
-                    .id("details-conn-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px_4()
-                    .py_2()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .when(empty, |col| {
-                                col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .py_3()
+                    let peer_rows: Vec<_> = t
+                        .peers
+                        .iter()
+                        .map(|p| {
+                            let (state_lbl, state_col) = peer_state_style(&p.state, muted);
+                            let transport_tag = p.transport.as_deref().map(format_peer_transport);
+                            let client_str = p
+                                .client_name
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("—")
+                                .to_string();
+                            let down_str = if p.down_speed_bps > 0 {
+                                format_speed(p.down_speed_bps)
+                            } else {
+                                "—".to_string()
+                            };
+                            let up_str = if p.up_speed_bps > 0 {
+                                format_speed(p.up_speed_bps)
+                            } else {
+                                "—".to_string()
+                            };
+                            let fetched_str = if p.fetched_bytes > 0 {
+                                format_bytes(p.fetched_bytes)
+                            } else {
+                                "—".to_string()
+                            };
+
+                            h_flex()
+                                .h(px(22.0))
+                                .items_center()
+                                .text_xs()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
                                         .child(
-                                            torrent_swarm_msg.unwrap_or_else(|| {
-                                                "No active socket workers for this download."
-                                                    .to_string()
-                                            }),
+                                            div()
+                                                .font_family("Consolas")
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(p.addr.clone()),
+                                        )
+                                        .when_some(transport_tag, |row, tag| {
+                                            row.child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(border_col.opacity(0.45))
+                                                    .text_color(muted)
+                                                    .flex_shrink_0()
+                                                    .child(tag),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(116.0))
+                                        .flex_shrink_0()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(client_str),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w(px(76.0))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .rounded_sm()
+                                                .bg(state_col.opacity(0.14))
+                                                .text_color(state_col)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .truncate()
+                                                .child(state_lbl),
                                         ),
                                 )
-                            })
-                            .children(rows),
-                    )
-                    .into_any_element()
+                                .child(
+                                    div()
+                                        .w(px(80.0))
+                                        .flex_shrink_0()
+                                        .font_family("Consolas")
+                                        .text_color(if p.down_speed_bps > 0 { fg } else { muted })
+                                        .text_right()
+                                        .truncate()
+                                        .child(down_str),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(74.0))
+                                        .flex_shrink_0()
+                                        .font_family("Consolas")
+                                        .text_color(if p.up_speed_bps > 0 {
+                                            torrent_accent
+                                        } else {
+                                            muted
+                                        })
+                                        .text_right()
+                                        .truncate()
+                                        .child(up_str),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(76.0))
+                                        .flex_shrink_0()
+                                        .font_family("Consolas")
+                                        .text_color(if p.fetched_bytes > 0 { fg } else { muted })
+                                        .text_right()
+                                        .truncate()
+                                        .child(fetched_str),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w(px(62.0))
+                                        .flex_shrink_0()
+                                        .justify_end()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .font_family("Consolas")
+                                        .child(div().text_color(muted).child(p.connections.to_string()))
+                                        .child(div().text_color(muted.opacity(0.6)).child("/"))
+                                        .child(
+                                            div()
+                                                .text_color(if p.errors > 0 { err_red } else { muted })
+                                                .child(p.errors.to_string()),
+                                        ),
+                                )
+                        })
+                        .collect();
+
+                    let empty_peers = peer_rows.is_empty();
+                    let empty_msg = match &snap.status {
+                        DownloadStatus::Paused => {
+                            "Torrent is paused — resume to reconnect to swarm peers."
+                        }
+                        DownloadStatus::Completed => {
+                            "Transfer complete — disconnected from the swarm."
+                        }
+                        DownloadStatus::Failed(_) => {
+                            "Torrent stopped — click Resume to retry connecting to peers."
+                        }
+                        _ => "Connecting to trackers and DHT — live peers will appear here shortly...",
+                    };
+
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            h_flex()
+                                .px_4()
+                                .py_1()
+                                .bg(card_bg.opacity(0.45))
+                                .border_b_1()
+                                .border_color(border_col)
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(summary_text),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .h(px(22.0))
+                                .px_4()
+                                .bg(sidebar_bg)
+                                .border_b_1()
+                                .border_color(border_col)
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(div().flex_1().child("Peer"))
+                                .child(div().w(px(116.0)).child("Client"))
+                                .child(div().w(px(76.0)).child("State"))
+                                .child(div().w(px(80.0)).text_right().child("Down"))
+                                .child(div().w(px(74.0)).text_right().child("Up"))
+                                .child(div().w(px(76.0)).text_right().child("Downloaded"))
+                                .child(div().w(px(62.0)).text_right().child("Conns / Err")),
+                        )
+                        .child(
+                            div()
+                                .id("details-conn-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .px_4()
+                                .py_1()
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .when(empty_peers, |col| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .py_2()
+                                                    .child(empty_msg),
+                                            )
+                                        })
+                                        .children(peer_rows),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    let rows: Vec<_> = snap
+                        .workers
+                        .iter()
+                        .map(|w| {
+                            let seg_pct = if w.end > w.start {
+                                (((w.current.saturating_sub(w.start)) as f64
+                                    / (w.end - w.start) as f64)
+                                    * 100.0)
+                                    .clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
+                            let dot_color = match w.state {
+                                WorkerState::Downloading => primary,
+                                WorkerState::Stealing => hex(0x38A7F5),
+                                WorkerState::Throttled | WorkerState::Retrying => hex(0xD9822B),
+                                WorkerState::Connecting => muted,
+                                WorkerState::Done => hex(0x2EA067),
+                            };
+                            let w_spd = disp
+                                .worker_speeds
+                                .iter()
+                                .find(|(wid, _)| *wid == w.id)
+                                .map(|(_, v)| *v)
+                                .unwrap_or(w.speed_bps);
+
+                            h_flex()
+                                .px_2()
+                                .py_0p5()
+                                .text_xs()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .w(px(48.0))
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                                        .child(format!("#{}", w.id)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .font_family("Consolas")
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} – {}",
+                                            format_bytes(w.start),
+                                            format_bytes(w.end)
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(58.0))
+                                        .font_family("Consolas")
+                                        .text_right()
+                                        .child(format!("{seg_pct:.0}%")),
+                                )
+                                .child(div().w(px(86.0)).text_color(dot_color).child(w.state.label()))
+                                .child(
+                                    div()
+                                        .w(px(160.0))
+                                        .font_family("Consolas")
+                                        .text_right()
+                                        .child(format_speed_dual(w_spd)),
+                                )
+                        })
+                        .collect();
+                    let empty = rows.is_empty();
+
+                    div()
+                        .id("details-conn-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .px_4()
+                        .py_2()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .when(empty, |col| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .py_3()
+                                            .child("No active socket workers for this download."),
+                                    )
+                                })
+                                .children(rows),
+                        )
+                        .into_any_element()
+                }
             }
 
             DetailsTab::Tools => {
@@ -2349,7 +2564,7 @@ impl MainWindow {
                             .child(tab_btn(
                                 DetailsTab::Connections,
                                 if is_torrent {
-                                    format!("Swarm ({torrent_peers_count})")
+                                    format!("Peers ({torrent_peers_count})")
                                 } else {
                                     format!("Connections ({worker_count})")
                                 },

@@ -161,6 +161,8 @@ pub struct SettingsWindow {
     torrent_ul_limit_input: Entity<InputState>,
     torrent_ratio_input: Entity<InputState>,
     torrent_port_input: Entity<InputState>,
+    torrent_write_cache_input: Entity<InputState>,
+    torrent_max_peers_input: Entity<InputState>,
 
     auto_open: bool,
     auto_close: bool,
@@ -177,6 +179,7 @@ pub struct SettingsWindow {
     torrent_seeding_mode: SeedingMode,
     torrent_enable_dht: bool,
     torrent_enable_utp: bool,
+    torrent_enable_upnp: bool,
 
     native_host_ok: bool,
     ffmpeg_ok: bool,
@@ -253,6 +256,16 @@ impl SettingsWindow {
                 .placeholder("0 = Auto")
                 .default_value(s.torrent_listen_port.to_string())
         });
+        let torrent_write_cache_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0 = Off")
+                .default_value(s.torrent_write_cache_mb.to_string())
+        });
+        let torrent_max_peers_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("e.g. 200")
+                .default_value(s.torrent_max_peers.to_string())
+        });
 
         let last_updater_rev = updater.revision();
         cx.spawn(async move |this, cx| {
@@ -290,6 +303,8 @@ impl SettingsWindow {
             torrent_ul_limit_input,
             torrent_ratio_input,
             torrent_port_input,
+            torrent_write_cache_input,
+            torrent_max_peers_input,
             auto_open: s.auto_open_progress_dialog,
             auto_close: s.auto_close_progress_dialog,
             minimize_tray: s.minimize_to_tray,
@@ -305,6 +320,7 @@ impl SettingsWindow {
             torrent_seeding_mode,
             torrent_enable_dht: s.torrent_enable_dht,
             torrent_enable_utp: s.torrent_enable_utp,
+            torrent_enable_upnp: s.torrent_enable_upnp,
             native_host_ok: is_native_host_registered(),
             ffmpeg_ok: is_ffmpeg_available(),
             note: None,
@@ -333,6 +349,7 @@ impl SettingsWindow {
         self.torrent_seeding_mode = seed_mode;
         self.torrent_enable_dht = s.torrent_enable_dht;
         self.torrent_enable_utp = s.torrent_enable_utp;
+        self.torrent_enable_upnp = s.torrent_enable_upnp;
 
         self.dir_input.update(cx, |st, cx| {
             st.set_value(s.default_save_dir.to_string_lossy().to_string(), window, cx)
@@ -384,6 +401,12 @@ impl SettingsWindow {
         });
         self.torrent_port_input.update(cx, |st, cx| {
             st.set_value(s.torrent_listen_port.to_string(), window, cx)
+        });
+        self.torrent_write_cache_input.update(cx, |st, cx| {
+            st.set_value(s.torrent_write_cache_mb.to_string(), window, cx)
+        });
+        self.torrent_max_peers_input.update(cx, |st, cx| {
+            st.set_value(s.torrent_max_peers.to_string(), window, cx)
         });
     }
 
@@ -490,6 +513,22 @@ impl SettingsWindow {
             .trim()
             .parse::<u16>()
             .unwrap_or(0);
+        let torrent_write_cache_mb = self
+            .torrent_write_cache_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(64)
+            .min(1024);
+        let torrent_max_peers = self
+            .torrent_max_peers_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(200)
+            .clamp(16, 1000);
 
         if let Err(e) = set_auto_start_enabled(self.auto_start) {
             self.note = Some(format!("Startup registry error: {e}"));
@@ -520,6 +559,9 @@ impl SettingsWindow {
             torrent_enable_dht: self.torrent_enable_dht,
             torrent_enable_utp: self.torrent_enable_utp,
             torrent_listen_port,
+            torrent_write_cache_mb,
+            torrent_max_peers,
+            torrent_enable_upnp: self.torrent_enable_upnp,
         };
 
         match self.manager.update_settings(new_settings) {
@@ -1076,6 +1118,64 @@ impl SettingsWindow {
                     .trim()
                     .parse::<f64>()
                     .unwrap_or(-1.0);
+                let cache_cur = self
+                    .torrent_write_cache_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(u32::MAX);
+                let peers_cur = self
+                    .torrent_max_peers_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(0);
+
+                let cache_presets: Vec<_> = [
+                    (0u32, "Off"),
+                    (32, "32 MB"),
+                    (64, "64 MB"),
+                    (128, "128 MB"),
+                    (256, "256 MB"),
+                ]
+                .into_iter()
+                .map(|(mb, lbl)| {
+                    Button::new(SharedString::from(format!("tor-cache-{mb}")))
+                        .xsmall()
+                        .with_variant(if cache_cur == mb {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(lbl)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.torrent_write_cache_input
+                                .update(cx, |st, cx| st.set_value(mb.to_string(), window, cx));
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+                let peers_presets: Vec<_> = [64u32, 128, 200, 300]
+                    .into_iter()
+                    .map(|n| {
+                        Button::new(SharedString::from(format!("tor-peers-{n}")))
+                            .xsmall()
+                            .with_variant(if peers_cur == n {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .label(n.to_string())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.torrent_max_peers_input
+                                    .update(cx, |st, cx| st.set_value(n.to_string(), window, cx));
+                                cx.notify();
+                            }))
+                    })
+                    .collect();
 
                 let policy_buttons: Vec<_> = [
                     SeedingMode::PauseOnComplete,
@@ -1309,6 +1409,95 @@ impl SettingsWindow {
                                     ),
                             ),
                     )
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2p5()
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Disk Write Cache (MiB, 0 = Off)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family("Consolas")
+                                                    .text_color(muted)
+                                                    .child(if cache_cur == 0 {
+                                                        "Off (Direct)".to_string()
+                                                    } else if cache_cur == u32::MAX {
+                                                        "—".to_string()
+                                                    } else {
+                                                        format!("{cache_cur} MB")
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .children(cache_presets)
+                                            .child(
+                                                div()
+                                                    .w(px(72.0))
+                                                    .child(Input::new(&self.torrent_write_cache_input).xsmall()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Coalesces small 16 KiB torrent blocks in RAM before sequential disk flushes to prevent HDD write stalls."),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Max Peers per Torrent"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .children(peers_presets)
+                                                    .child(
+                                                        div()
+                                                            .w(px(64.0))
+                                                            .child(Input::new(&self.torrent_max_peers_input).xsmall()),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Maximum concurrent swarm connections per torrent (16–1000)."),
+                                    ),
+                            ),
+                    )
                     .child(setting_switch_row(
                         "sw-tor-dht",
                         "Enable DHT (Distributed Hash Table)",
@@ -1332,6 +1521,19 @@ impl SettingsWindow {
                         muted,
                         cx.listener(|this, checked: &bool, _, cx| {
                             this.torrent_enable_utp = *checked;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(setting_switch_row(
+                        "sw-tor-upnp",
+                        "Enable UPnP Port Forwarding",
+                        "Automatically map the incoming listen port on your router for better peer connectivity",
+                        self.torrent_enable_upnp,
+                        card_bg,
+                        border_col,
+                        muted,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.torrent_enable_upnp = *checked;
                             cx.notify();
                         }),
                     ))

@@ -12,7 +12,7 @@ use crate::ui::icons::{
 use crate::ui::theme::hex;
 use dart_engine::{
     DownloadId, DownloadKind, DownloadManager, DownloadSnapshot, DownloadStatus, SeedingPolicy,
-    WorkerState,
+    TorrentPeerInfo, WorkerState,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -58,6 +58,7 @@ pub fn open_progress_dialog(id: DownloadId, manager: Arc<DownloadManager>, cx: &
 enum DialogTab {
     Workers,
     Files,
+    Peers,
     SpeedLimit,
     Details,
 }
@@ -446,7 +447,7 @@ impl Render for ProgressDialog {
         } else {
             let effective_tab = if is_torrent && self.tab == DialogTab::Workers {
                 DialogTab::Files
-            } else if !is_torrent && self.tab == DialogTab::Files {
+            } else if !is_torrent && matches!(self.tab, DialogTab::Files | DialogTab::Peers) {
                 DialogTab::Workers
             } else {
                 self.tab
@@ -466,6 +467,9 @@ impl Render for ProgressDialog {
                     primary,
                     cx,
                 ),
+                DialogTab::Peers => {
+                    self.render_peers_tab(&snap, sidebar_bg, border_col, fg, muted)
+                }
                 DialogTab::SpeedLimit => self.render_speed_limit_tab(&snap, muted, cx),
                 DialogTab::Details => {
                     self.render_details_tab(&snap, elapsed_secs, muted, cx)
@@ -630,10 +634,19 @@ impl Render for ProgressDialog {
                                     .when(is_torrent, |row| {
                                         let file_cnt =
                                             snap.torrent.as_ref().map(|t| t.files.len());
+                                        let peer_cnt = snap
+                                            .torrent
+                                            .as_ref()
+                                            .map(|t| t.peers_connected as usize);
                                         row.child(tab_btn(
                                             DialogTab::Files,
                                             "Files".to_string(),
                                             file_cnt,
+                                        ))
+                                        .child(tab_btn(
+                                            DialogTab::Peers,
+                                            "Peers".to_string(),
+                                            peer_cnt,
                                         ))
                                     })
                                     .when(!is_torrent, |row| {
@@ -1200,11 +1213,8 @@ impl ProgressDialog {
                 )
             };
 
-            let pieces_sub = if t.total_pieces > 0 {
-                format!(
-                    "{} seeders • {}/{} pcs",
-                    t.seeders, t.completed_pieces, t.total_pieces
-                )
+            let peers_sub = if t.seeders == 1 {
+                "1 seeder".to_string()
             } else {
                 format!("{} seeders", t.seeders)
             };
@@ -1223,7 +1233,7 @@ impl ProgressDialog {
                     "Peers",
                     format!("{} / {}", t.peers_connected, t.peers_total),
                     None,
-                    pieces_sub,
+                    peers_sub,
                 ))
                 .into_any_element();
         }
@@ -1457,6 +1467,219 @@ impl ProgressDialog {
                     .child(div().flex_1().child("File"))
                     .child(div().w(px(106.0)).child("Progress"))
                     .child(div().w(px(132.0)).text_right().child("Size")),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_peers_tab(
+        &self,
+        snap: &DownloadSnapshot,
+        sidebar_bg: Hsla,
+        border_col: Hsla,
+        fg: Hsla,
+        muted: Hsla,
+    ) -> AnyElement {
+        let torrent_accent = hex(0x1EA896);
+        let err_red = hex(0xDC4C46);
+        let peers: &[TorrentPeerInfo] = snap
+            .torrent
+            .as_ref()
+            .map(|t| t.peers.as_slice())
+            .unwrap_or(&[]);
+
+        let rows: Vec<_> = peers
+            .iter()
+            .map(|p| {
+                let (state_lbl, state_col) = peer_state_style(&p.state, muted);
+                let transport_tag = p.transport.as_deref().map(format_peer_transport);
+                let client_label = p
+                    .client_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                let (speed_str, speed_col) = if p.down_speed_bps > 0 {
+                    (format_speed(p.down_speed_bps), fg)
+                } else if p.up_speed_bps > 0 {
+                    (format!("↑ {}", format_speed(p.up_speed_bps)), torrent_accent)
+                } else {
+                    ("—".to_string(), muted)
+                };
+
+                let downloaded_str = if p.fetched_bytes > 0 {
+                    format_bytes(p.fetched_bytes)
+                } else {
+                    "—".to_string()
+                };
+
+                h_flex()
+                    .h(px(24.0))
+                    .items_center()
+                    .text_xs()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(p.addr.clone()),
+                            )
+                            .when_some(transport_tag, |row, tag| {
+                                row.child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(border_col.opacity(0.45))
+                                        .text_color(muted)
+                                        .flex_shrink_0()
+                                        .child(tag),
+                                )
+                            })
+                            .when_some(client_label, |row, client| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(client),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .w(px(78.0))
+                            .flex_shrink_0()
+                            .items_center()
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(state_col.opacity(0.14))
+                                    .text_color(state_col)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(state_lbl),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(84.0))
+                            .flex_shrink_0()
+                            .font_family("Consolas")
+                            .text_color(speed_col)
+                            .text_right()
+                            .truncate()
+                            .child(speed_str),
+                    )
+                    .child(
+                        div()
+                            .w(px(80.0))
+                            .flex_shrink_0()
+                            .font_family("Consolas")
+                            .text_color(if p.fetched_bytes > 0 { fg } else { muted })
+                            .text_right()
+                            .truncate()
+                            .child(downloaded_str),
+                    )
+                    .child(
+                        h_flex()
+                            .w(px(72.0))
+                            .flex_shrink_0()
+                            .justify_end()
+                            .items_center()
+                            .gap_0p5()
+                            .font_family("Consolas")
+                            .child(div().text_color(muted).child(p.connections.to_string()))
+                            .child(div().text_color(muted.opacity(0.6)).child("/"))
+                            .child(
+                                div()
+                                    .text_color(if p.errors > 0 { err_red } else { muted })
+                                    .child(p.errors.to_string()),
+                            ),
+                    )
+            })
+            .collect();
+
+        let body: AnyElement = if rows.is_empty() {
+            let (empty_icon, empty_title, empty_sub) = match &snap.status {
+                DownloadStatus::Paused => (
+                    ICON_PAUSE,
+                    "Download paused",
+                    "Click Resume below to reconnect to torrent swarm peers.",
+                ),
+                DownloadStatus::Completed => (
+                    ICON_CHECK_CHECK,
+                    "Transfer complete",
+                    "Torrent finished and disconnected from the swarm.",
+                ),
+                DownloadStatus::Failed(_) => (
+                    ICON_TRIANGLE_ALERT,
+                    "Download stopped",
+                    "Click Resume below to retry connecting to trackers and DHT.",
+                ),
+                _ => (
+                    ICON_GLOBE,
+                    "Connecting to swarm peers...",
+                    "Live peers from trackers and DHT will appear here as connections establish.",
+                ),
+            };
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .px_4()
+                .child(ui_icon(empty_icon, 20.0, muted.opacity(0.75)))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(empty_title),
+                )
+                .child(div().text_xs().text_color(muted).child(empty_sub))
+                .into_any_element()
+        } else {
+            div()
+                .id("pd-peers-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .px_3()
+                .py_1()
+                .child(v_flex().gap_0p5().children(rows))
+                .into_any_element()
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .h(px(24.0))
+                    .px_3()
+                    .bg(sidebar_bg.opacity(0.4))
+                    .border_b_1()
+                    .border_color(border_col)
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(div().flex_1().child("Peer"))
+                    .child(div().w(px(78.0)).child("State"))
+                    .child(div().w(px(84.0)).text_right().child("Down Speed"))
+                    .child(div().w(px(80.0)).text_right().child("Downloaded"))
+                    .child(div().w(px(72.0)).text_right().child("Conns / Err")),
             )
             .child(body)
             .into_any_element()
@@ -1972,6 +2195,34 @@ impl ProgressDialog {
                     ),
             )
             .into_any_element()
+    }
+}
+
+pub(crate) fn peer_state_style(state: &str, muted: Hsla) -> (&'static str, Hsla) {
+    if state.eq_ignore_ascii_case("live") {
+        ("Live", hex(0x2EA067))
+    } else if state.eq_ignore_ascii_case("connecting") {
+        ("Connecting", hex(0xD9822B))
+    } else if state.eq_ignore_ascii_case("queued") {
+        ("Queued", muted)
+    } else if state.eq_ignore_ascii_case("dead") {
+        ("Dead", hex(0xDC4C46))
+    } else if state.eq_ignore_ascii_case("not needed") {
+        ("Not needed", muted.opacity(0.75))
+    } else {
+        ("Idle", muted)
+    }
+}
+
+pub(crate) fn format_peer_transport(transport: &str) -> String {
+    if transport.eq_ignore_ascii_case("tcp") {
+        "TCP".to_string()
+    } else if transport.eq_ignore_ascii_case("utp") {
+        "uTP".to_string()
+    } else if transport.eq_ignore_ascii_case("socks") {
+        "SOCKS".to_string()
+    } else {
+        transport.to_uppercase()
     }
 }
 

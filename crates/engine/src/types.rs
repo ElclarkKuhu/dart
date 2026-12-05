@@ -134,6 +134,41 @@ pub struct TorrentFileInfo {
     pub selected: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TorrentPeerInfo {
+    /// Remote peer socket address (`IP:port`).
+    pub addr: String,
+    /// Peer lifecycle state (`"live"`, `"connecting"`, `"queued"`, `"dead"`, `"not needed"`).
+    pub state: String,
+    /// Active transport protocol (`"tcp"`, `"uTP"`, `"socks"`), if live.
+    #[serde(default)]
+    pub transport: Option<String>,
+    /// Peer client name & version from extended handshake, if available.
+    #[serde(default)]
+    pub client_name: Option<String>,
+    /// Cumulative bytes downloaded from this peer.
+    #[serde(default)]
+    pub fetched_bytes: u64,
+    /// Cumulative bytes uploaded to this peer.
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    /// Current download throughput from this peer in bytes/sec.
+    #[serde(default)]
+    pub down_speed_bps: u64,
+    /// Current upload throughput to this peer in bytes/sec.
+    #[serde(default)]
+    pub up_speed_bps: u64,
+    /// Verified pieces downloaded from this peer.
+    #[serde(default)]
+    pub pieces: u32,
+    /// Total connections (outgoing + incoming) established with this peer.
+    #[serde(default)]
+    pub connections: u32,
+    /// Total connection/protocol errors recorded for this peer.
+    #[serde(default)]
+    pub errors: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TorrentInfo {
     pub info_hash: String,
@@ -169,6 +204,8 @@ pub struct TorrentInfo {
     pub upload_speed_limit_bps: Option<u64>,
     #[serde(default)]
     pub files: Vec<TorrentFileInfo>,
+    #[serde(skip)]
+    pub peers: Vec<TorrentPeerInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -482,6 +519,12 @@ pub struct EngineSettings {
     pub torrent_enable_utp: bool,
     #[serde(default)]
     pub torrent_listen_port: u16,
+    #[serde(default = "default_torrent_write_cache_mb")]
+    pub torrent_write_cache_mb: u32,
+    #[serde(default = "default_torrent_max_peers")]
+    pub torrent_max_peers: u32,
+    #[serde(default = "default_true")]
+    pub torrent_enable_upnp: bool,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -490,6 +533,14 @@ fn default_timeout_secs() -> u64 {
 
 fn default_max_retries() -> u32 {
     5
+}
+
+fn default_torrent_write_cache_mb() -> u32 {
+    64
+}
+
+fn default_torrent_max_peers() -> u32 {
+    200
 }
 
 impl Default for EngineSettings {
@@ -522,6 +573,9 @@ impl Default for EngineSettings {
             torrent_enable_dht: true,
             torrent_enable_utp: true,
             torrent_listen_port: 0,
+            torrent_write_cache_mb: default_torrent_write_cache_mb(),
+            torrent_max_peers: default_torrent_max_peers(),
+            torrent_enable_upnp: true,
         }
     }
 }
