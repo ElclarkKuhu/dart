@@ -193,7 +193,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::parse_launch_args;
 
     #[test]
     fn parses_background_and_torrent_launch_args() {
