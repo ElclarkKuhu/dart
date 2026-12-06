@@ -61,7 +61,11 @@ fn try_connect_ipc() -> Option<(TcpStream, IpcInfo)> {
     Some((stream, info))
 }
 
-fn launch_dart_app() -> Result<()> {
+fn should_launch_in_background(payload: &Value) -> bool {
+    payload.get("type").and_then(|v| v.as_str()) != Some("focus")
+}
+
+fn launch_dart_app(background: bool) -> Result<()> {
     let self_exe = std::env::current_exe()?;
     let dir = self_exe.parent().context("No executable parent directory")?;
     let app_exe = dir.join(if cfg!(windows) { "dart.exe" } else { "dart" });
@@ -70,6 +74,9 @@ fn launch_dart_app() -> Result<()> {
     }
 
     let mut cmd = std::process::Command::new(app_exe);
+    if background {
+        cmd.arg("--background");
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -105,7 +112,7 @@ fn forward_to_app(payload: &Value) -> Result<Value> {
     let (stream, info) = match try_connect_ipc() {
         Some(pair) => pair,
         None => {
-            launch_dart_app()?;
+            launch_dart_app(should_launch_in_background(payload))?;
             let deadline = Instant::now() + Duration::from_secs(6);
             loop {
                 if let Some(pair) = try_connect_ipc() {
@@ -222,5 +229,27 @@ mod tests {
         let received = server.join().unwrap();
         assert_eq!(received["token"], "secret-token");
         assert_eq!(received["payload"], payload);
+    }
+
+    #[test]
+    fn launches_in_background_for_downloads_and_pings() {
+        assert!(should_launch_in_background(&serde_json::json!({
+            "type": "add_download",
+            "url": "https://example.com/file.zip"
+        })));
+        assert!(should_launch_in_background(&serde_json::json!({
+            "type": "add_stream",
+            "url": "https://example.com/video.m3u8"
+        })));
+        assert!(should_launch_in_background(&serde_json::json!({
+            "type": "add_torrent",
+            "url": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        })));
+        assert!(should_launch_in_background(&serde_json::json!({
+            "type": "ping"
+        })));
+        assert!(!should_launch_in_background(&serde_json::json!({
+            "type": "focus"
+        })));
     }
 }

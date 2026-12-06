@@ -66,7 +66,7 @@ Name: "{group}\Uninstall Dart"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Dart"; Filename: "{app}\dart.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Dart"; ValueData: """{app}\dart.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Dart"; ValueData: """{app}\dart.exe"" --background"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\dart-cli.exe"; Parameters: "install-host"; Flags: runhidden waituntilterminated; StatusMsg: "Registering Chromium Native Messaging host..."

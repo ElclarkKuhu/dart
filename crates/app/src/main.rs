@@ -8,9 +8,66 @@ mod updater_state;
 use dart_engine::DownloadManager;
 use gpui_kit::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use ui::main_window::MainWindow;
 use ui::theme::apply_native_theme;
 use updater_state::AppUpdater;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaunchArgs {
+    background: bool,
+    torrent_sources: Vec<String>,
+}
+
+fn parse_launch_args(args: &[String]) -> LaunchArgs {
+    let mut parsed = LaunchArgs::default();
+    for arg in args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "--background" | "--hidden" | "--minimized") {
+            parsed.background = true;
+            continue;
+        }
+        if dart_engine::is_torrent_source(trimmed, None) {
+            parsed.torrent_sources.push(trimmed.to_string());
+        }
+    }
+    parsed
+}
+
+fn try_forward_to_running_instance(data_dir: &std::path::Path, launch: &LaunchArgs) -> bool {
+    if !launch.torrent_sources.is_empty() {
+        let mut forwarded = false;
+        for source in &launch.torrent_sources {
+            let payload = serde_json::json!({
+                "type": "add_download",
+                "url": source,
+                "filename": serde_json::Value::Null,
+                "headers": {},
+                "kind": "Torrent",
+            });
+            let ok = ipc::send_ipc_to_running(data_dir, &payload)
+                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            if !ok {
+                return false;
+            }
+            forwarded = true;
+        }
+        return forwarded;
+    }
+
+    let payload = if launch.background {
+        serde_json::json!({ "type": "ping" })
+    } else {
+        serde_json::json!({ "type": "focus" })
+    };
+    ipc::send_ipc_to_running(data_dir, &payload)
+        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -22,6 +79,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    let launch = parse_launch_args(&args);
+    let data_dir = dart_engine::default_data_dir();
+    if try_forward_to_running_instance(&data_dir, &launch) {
+        std::process::exit(0);
     }
 
     std::thread::spawn(dart_engine::updater::cleanup_old_update_temps);
@@ -48,17 +111,16 @@ fn main() {
     let manager = DownloadManager::new(rt_handle.clone());
     let ipc_bridge = ipc::IpcBridge::new();
     let updater = AppUpdater::new();
+    let quitting = Arc::new(AtomicBool::new(false));
 
-    for arg in args.iter().skip(1) {
-        let trimmed = arg.trim();
-        if dart_engine::is_torrent_source(trimmed, None) {
-            ipc_bridge.push(ipc::IpcCommand::AddDownload {
-                url: trimmed.to_string(),
-                filename: None,
-                headers: std::collections::HashMap::new(),
-                kind: dart_engine::DownloadKind::Torrent,
-            });
-        }
+    let start_hidden = launch.background || !launch.torrent_sources.is_empty();
+    for source in launch.torrent_sources {
+        ipc_bridge.push(ipc::IpcCommand::AddDownload {
+            url: source,
+            filename: None,
+            headers: std::collections::HashMap::new(),
+            kind: dart_engine::DownloadKind::Torrent,
+        });
     }
 
     {
@@ -90,22 +152,62 @@ fn main() {
                     title: Some("Dart".into()),
                     ..Default::default()
                 }),
-                focus: true,
-                show: true,
+                focus: !start_hidden,
+                show: !start_hidden,
                 ..Default::default()
             };
 
-        let mgr = Arc::clone(&manager);
-        let handle = rt_handle.clone();
-        let bridge = Arc::clone(&ipc_bridge);
-        let upd = Arc::clone(&updater);
+            let mgr = Arc::clone(&manager);
+            let handle = rt_handle.clone();
+            let bridge = Arc::clone(&ipc_bridge);
+            let upd = Arc::clone(&updater);
+            let quit_flag = Arc::clone(&quitting);
 
-        gpui_kit::open_window(opts, cx, move |window, cx| {
-            window.defer(cx, |window, _| {
-                platform::bring_window_to_front_once(window);
-            });
-            cx.new(|cx| MainWindow::new(mgr, handle, bridge, upd, window, cx))
-        })
-        .expect("Failed to open Dart main window");
-    });
+            gpui_kit::open_window(opts, cx, move |window, cx| {
+                let mgr_close = Arc::clone(&mgr);
+                let quit_close = Arc::clone(&quit_flag);
+                window.on_window_should_close(cx, move |window, cx| {
+                    if quit_close.load(Ordering::SeqCst) {
+                        return true;
+                    }
+                    if mgr_close.settings().minimize_to_tray {
+                        platform::hide_window(window);
+                        return false;
+                    }
+                    quit_close.store(true, Ordering::SeqCst);
+                    mgr_close.pause_all();
+                    cx.quit();
+                    true
+                });
+
+                if !start_hidden {
+                    window.defer(cx, |window, _| {
+                        platform::bring_window_to_front_once(window);
+                    });
+                }
+                cx.new(|cx| MainWindow::new(mgr, handle, bridge, upd, quit_flag, window, cx))
+            })
+            .expect("Failed to open Dart main window");
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_background_and_torrent_launch_args() {
+        let plain = parse_launch_args(&["dart.exe".to_string()]);
+        assert!(!plain.background);
+        assert!(plain.torrent_sources.is_empty());
+
+        let bg = parse_launch_args(&["dart.exe".to_string(), "--background".to_string()]);
+        assert!(bg.background);
+        assert!(bg.torrent_sources.is_empty());
+
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu";
+        let tor = parse_launch_args(&["dart.exe".to_string(), magnet.to_string()]);
+        assert!(!tor.background);
+        assert_eq!(tor.torrent_sources, vec![magnet.to_string()]);
+    }
 }

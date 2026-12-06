@@ -6,23 +6,25 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-use tray_icon::{Icon as TrayIconImage, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::{HWND, LPARAM};
+use tray_icon::{
+    Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{
     ITaskbarList3, TBPF_ERROR, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TBPFLAG, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowThreadProcessId,
-    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
+    IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
 };
-use windows::core::{BOOL, PCWSTR};
+use windows::core::PCWSTR;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -97,7 +99,17 @@ impl TrayController {
 
         let actions_click = Arc::clone(&actions);
         TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-            if matches!(ev, TrayIconEvent::DoubleClick { .. } | TrayIconEvent::Click { .. }) {
+            if matches!(
+                ev,
+                TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } | TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
                 actions_click.lock().push_back(TrayAction::ShowMain);
             }
         }));
@@ -198,7 +210,7 @@ pub struct TaskbarProgress {
 }
 
 impl TaskbarProgress {
-    pub fn new() -> Self {
+    pub fn for_window(window: &gpui_kit::Window) -> Self {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let list: Option<ITaskbarList3> =
@@ -206,7 +218,10 @@ impl TaskbarProgress {
             if let Some(ref tb) = list {
                 let _ = tb.HrInit();
             }
-            Self { list, hwnd: None }
+            Self {
+                list,
+                hwnd: window_hwnd(window),
+            }
         }
     }
 
@@ -214,12 +229,12 @@ impl TaskbarProgress {
         let Some(ref tb) = self.list else {
             return;
         };
-        if self.hwnd.is_none() {
-            self.hwnd = find_own_main_hwnd();
-        }
         let Some(hwnd) = self.hwnd else {
             return;
         };
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return;
+        }
         let flag: TBPFLAG = match state {
             TaskbarState::NoProgress => TBPF_NOPROGRESS,
             TaskbarState::Normal => TBPF_NORMAL,
@@ -237,42 +252,35 @@ impl TaskbarProgress {
     }
 }
 
-unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let target_pid = unsafe { GetCurrentProcessId() };
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid == target_pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        let out = unsafe { &mut *(lparam.0 as *mut Option<HWND>) };
-        *out = Some(hwnd);
-        return BOOL(0);
-    }
-    BOOL(1)
+fn window_hwnd(window: &gpui_kit::Window) -> Option<HWND> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    Some(HWND(win32.hwnd.get() as *mut std::ffi::c_void))
 }
 
-fn find_own_main_hwnd() -> Option<HWND> {
-    let mut found: Option<HWND> = None;
+/// Hides a GPUI window (e.g. so Dart stays running in the system tray).
+pub fn hide_window(window: &gpui_kit::Window) {
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
     unsafe {
-        let _ = EnumWindows(
-            Some(enum_windows_cb),
-            LPARAM(&mut found as *mut Option<HWND> as isize),
-        );
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
-    found
 }
 
 /// Raises a GPUI window to the foreground once without leaving it pinned (`HWND_TOPMOST`).
 pub fn bring_window_to_front_once(window: &gpui_kit::Window) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+    let Some(hwnd) = window_hwnd(window) else {
         return;
     };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
 
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
 
         let fg_hwnd = GetForegroundWindow();
@@ -548,7 +556,7 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<()> {
 
     if enabled {
         let exe = std::env::current_exe()?;
-        let quoted = format!("\"{}\"", exe.display());
+        let quoted = format!("\"{}\" --background", exe.display());
         let data_wide: Vec<u16> = std::ffi::OsStr::new(&quoted)
             .encode_wide()
             .chain(std::iter::once(0))

@@ -21,11 +21,18 @@ pub enum IpcCommand {
     FocusWindow,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct IpcInfoFile {
     port: u16,
     token: String,
+    #[allow(dead_code)]
     pid: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct OutgoingEnvelope<'a> {
+    token: &'a str,
+    payload: &'a serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +108,39 @@ pub async fn start_ipc_server(data_dir: PathBuf, bridge: Arc<IpcBridge>) -> Resu
     });
 
     Ok(())
+}
+
+/// Attempts to send a single IPC command to an already-running Dart desktop instance.
+/// Returns `Some(response)` if a running instance accepted the request, or `None` if
+/// no live Dart instance is listening.
+pub fn send_ipc_to_running(
+    data_dir: &std::path::Path,
+    payload: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    use std::io::{BufRead, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let raw = std::fs::read(data_dir.join("ipc.json")).ok()?;
+    let info: IpcInfoFile = serde_json::from_slice(&raw).ok()?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let env = OutgoingEnvelope {
+        token: &info.token,
+        payload,
+    };
+    let mut line = serde_json::to_vec(&env).ok()?;
+    line.push(b'\n');
+    stream.write_all(&line).ok()?;
+    stream.flush().ok()?;
+
+    let mut resp_line = String::new();
+    let mut reader = std::io::BufReader::new(stream);
+    reader.read_line(&mut resp_line).ok()?;
+    serde_json::from_str(resp_line.trim()).ok()
 }
 
 fn handle_payload(payload: serde_json::Value, bridge: &IpcBridge) -> serde_json::Value {

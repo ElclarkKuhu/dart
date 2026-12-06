@@ -34,6 +34,7 @@ use gpui_kit::*;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +151,7 @@ pub struct MainWindow {
     rt: tokio::runtime::Handle,
     ipc_bridge: Arc<IpcBridge>,
     updater: Arc<AppUpdater>,
+    quitting: Arc<AtomicBool>,
     last_updater_rev: u64,
     tray: Option<TrayController>,
     taskbar: TaskbarProgress,
@@ -190,6 +192,7 @@ impl MainWindow {
         rt: tokio::runtime::Handle,
         ipc_bridge: Arc<IpcBridge>,
         updater: Arc<AppUpdater>,
+        quitting: Arc<AtomicBool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -207,7 +210,7 @@ impl MainWindow {
         let snapshots = manager.list_snapshots();
         let selected_id = snapshots.first().map(|s| s.id);
         let tray = TrayController::new().ok();
-        let taskbar = TaskbarProgress::new();
+        let taskbar = TaskbarProgress::for_window(window);
 
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter..."));
         let refresh_url_input = cx.new(|cx| {
@@ -260,6 +263,7 @@ impl MainWindow {
             rt,
             ipc_bridge,
             updater,
+            quitting,
             last_updater_rev,
             tray,
             taskbar,
@@ -295,6 +299,7 @@ impl MainWindow {
         let handle = self.window_handle;
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, _| {
+                window.activate_window();
                 bring_window_to_front_once(window);
             });
         });
@@ -303,6 +308,7 @@ impl MainWindow {
     /// Returns true if anything changed visually and `cx.notify()` is needed.
     fn poll_background(&mut self, cx: &mut Context<Self>) -> bool {
         if self.updater.take_quit_requested() {
+            self.quitting.store(true, Ordering::SeqCst);
             self.manager.pause_all();
             cx.quit();
             return false;
@@ -470,7 +476,6 @@ impl MainWindow {
                     self.raise_main_window(cx);
                 }
                 TrayAction::AddUrl => {
-                    self.raise_main_window(cx);
                     let mgr = Arc::clone(&self.manager);
                     let rt = self.rt.clone();
                     cx.defer(move |cx| open_add_window(mgr, rt, cx));
@@ -482,6 +487,7 @@ impl MainWindow {
                     self.manager.resume_all();
                 }
                 TrayAction::Quit => {
+                    self.quitting.store(true, Ordering::SeqCst);
                     self.manager.pause_all();
                     cx.quit();
                 }

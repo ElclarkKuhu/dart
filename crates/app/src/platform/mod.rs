@@ -4,7 +4,7 @@ pub mod windows;
 #[cfg(windows)]
 pub use windows::{
     TaskbarProgress, TaskbarState, TrayAction, TrayController, bring_window_to_front_once,
-    ensure_native_host_registered, is_auto_start_enabled, is_ffmpeg_available,
+    ensure_native_host_registered, hide_window, is_auto_start_enabled, is_ffmpeg_available,
     is_native_host_registered, register_native_host, set_auto_start_enabled,
 };
 
@@ -41,7 +41,7 @@ pub mod fallback {
 
     pub struct TaskbarProgress;
     impl TaskbarProgress {
-        pub fn new() -> Self {
+        pub fn for_window(_window: &gpui_kit::Window) -> Self {
             Self
         }
         pub fn update(&mut self, _state: TaskbarState, _completed: u64, _total: u64) {}
@@ -54,6 +54,8 @@ pub mod fallback {
     pub fn ensure_native_host_registered() -> Result<bool> {
         Ok(false)
     }
+
+    pub fn hide_window(_window: &gpui_kit::Window) {}
 
     pub fn bring_window_to_front_once(_window: &gpui_kit::Window) {}
 
