@@ -351,8 +351,12 @@ pub(crate) struct DownloadProbe {
     pub rtt_task: Option<tokio::task::JoinHandle<Option<u64>>>,
 }
 
+/// Files at or below this size use the single-request fast path (no second GET,
+/// no post-probe DNS lookup, no multi-socket coordinator, no NTFS sparse ioctl).
+pub const SMALL_FILE_FAST_PATH_BYTES: u64 = 2 * 1024 * 1024;
+
 pub async fn probe_url(url: &str, custom_headers: &HashMap<String, String>) -> Result<ProbeResult> {
-    let mut probed = probe_url_for_download(url, custom_headers).await?;
+    let mut probed = probe_url_with_mode(url, custom_headers, false).await?;
     drop(probed.initial_response);
     drop(probed.warm_client);
     if let Some(task) = probed.rtt_task.take() {
@@ -369,6 +373,14 @@ pub(crate) async fn probe_url_for_download(
     url: &str,
     custom_headers: &HashMap<String, String>,
 ) -> Result<DownloadProbe> {
+    probe_url_with_mode(url, custom_headers, true).await
+}
+
+async fn probe_url_with_mode(
+    url: &str,
+    custom_headers: &HashMap<String, String>,
+    allow_small_fast_path: bool,
+) -> Result<DownloadProbe> {
     let cfg = get_http_config();
     let custom_ua = custom_user_agent(custom_headers);
 
@@ -378,10 +390,10 @@ pub(crate) async fn probe_url_for_download(
         } else {
             BROWSER_UA.to_string()
         };
-        return match probe_with_ua(url, custom_headers, &ua).await {
+        return match probe_with_ua(url, custom_headers, &ua, allow_small_fast_path).await {
             Ok(res) => Ok(res),
             Err(primary_err) if cfg.user_agent_mode == UserAgentMode::Auto => {
-                match probe_with_ua(url, custom_headers, &alternate_ua).await {
+                match probe_with_ua(url, custom_headers, &alternate_ua, allow_small_fast_path).await {
                     Ok(res) => Ok(res),
                     Err(_) => Err(primary_err),
                 }
@@ -391,14 +403,20 @@ pub(crate) async fn probe_url_for_download(
     }
 
     match cfg.user_agent_mode {
-        UserAgentMode::Dart => probe_with_ua(url, custom_headers, DEFAULT_UA).await,
-        UserAgentMode::Chrome => probe_with_ua(url, custom_headers, BROWSER_UA).await,
-        UserAgentMode::Auto => match probe_with_ua(url, custom_headers, DEFAULT_UA).await {
+        UserAgentMode::Dart => {
+            probe_with_ua(url, custom_headers, DEFAULT_UA, allow_small_fast_path).await
+        }
+        UserAgentMode::Chrome => {
+            probe_with_ua(url, custom_headers, BROWSER_UA, allow_small_fast_path).await
+        }
+        UserAgentMode::Auto => match probe_with_ua(url, custom_headers, DEFAULT_UA, allow_small_fast_path).await {
             Ok(res) => Ok(res),
-            Err(primary_err) => match probe_with_ua(url, custom_headers, BROWSER_UA).await {
-                Ok(res) => Ok(res),
-                Err(_) => Err(primary_err),
-            },
+            Err(primary_err) => {
+                match probe_with_ua(url, custom_headers, BROWSER_UA, allow_small_fast_path).await {
+                    Ok(res) => Ok(res),
+                    Err(_) => Err(primary_err),
+                }
+            }
         },
     }
 }
@@ -407,6 +425,7 @@ async fn probe_with_ua(
     url: &str,
     custom_headers: &HashMap<String, String>,
     ua: &str,
+    allow_small_fast_path: bool,
 ) -> Result<DownloadProbe> {
     let headers = build_header_map_with_ua(custom_headers, Some(ua));
     let cfg = get_http_config();
@@ -417,10 +436,10 @@ async fn probe_with_ua(
 
     // Try HTTP/1.1 first so multi-socket TCP parallelism is used whenever supported.
     let ((client, resp, http_ttfb_ms), http1_supported) =
-        match try_probe_request(url, &headers, true).await {
+        match try_probe_request(url, &headers, true, allow_small_fast_path).await {
             Ok(r) => (r, true),
             Err(h1_err) => {
-                let r = try_probe_request(url, &headers, false)
+                let r = try_probe_request(url, &headers, false, allow_small_fast_path)
                     .await
                     .with_context(|| format!("Probe failed (HTTP/1.1: {h1_err})"))?;
                 (r, false)
@@ -480,13 +499,19 @@ async fn try_probe_request(
     url: &str,
     headers: &HeaderMap,
     force_http1: bool,
+    allow_small_fast_path: bool,
 ) -> Result<(Client, reqwest::Response, u64)> {
     let client = build_worker_client(force_http1)?;
+    let range_hdr = if allow_small_fast_path {
+        format!("bytes=0-{}", SMALL_FILE_FAST_PATH_BYTES - 1)
+    } else {
+        "bytes=0-0".to_string()
+    };
     let start = Instant::now();
     let resp = client
         .get(url)
         .headers(headers.clone())
-        .header(RANGE, "bytes=0-0")
+        .header(RANGE, range_hdr)
         .send()
         .await?;
     let ttfb_ms = start.elapsed().as_millis() as u64;
@@ -521,7 +546,20 @@ async fn finalize_probe_metadata(
     let mut warm_client = None;
     let mut initial_response = None;
 
-    if status == StatusCode::PARTIAL_CONTENT && content_len == Some(1) {
+    let is_small_complete_206 = status == StatusCode::PARTIAL_CONTENT
+        && meta
+            .total_size
+            .is_some_and(|tot| tot > 0 && tot <= SMALL_FILE_FAST_PATH_BYTES)
+        && content_len == meta.total_size;
+    let is_small_complete_200 = status == StatusCode::OK
+        && meta
+            .total_size
+            .is_some_and(|tot| tot > 0 && tot <= SMALL_FILE_FAST_PATH_BYTES);
+
+    if is_small_complete_206 || is_small_complete_200 {
+        // The entire small file is already arriving on this response — keep it for zero-extra-RTT download.
+        initial_response = Some(resp);
+    } else if status == StatusCode::PARTIAL_CONTENT && content_len == Some(1) {
         // Drain the 1-byte 206 probe payload so the keep-alive TCP+TLS socket stays warm for Worker #1.
         if matches!(
             tokio::time::timeout(Duration::from_millis(500), resp.bytes()).await,
@@ -536,7 +574,13 @@ async fn finalize_probe_metadata(
         drop(resp);
     }
 
-    let addrs = if enable_dual_stack && !is_proxied {
+    let skip_extra_dns = initial_response.is_some()
+        || meta
+            .total_size
+            .is_some_and(|tot| tot <= SMALL_FILE_FAST_PATH_BYTES);
+    let addrs = if skip_extra_dns {
+        Vec::new()
+    } else if enable_dual_stack && !is_proxied {
         resolve_interleaved_addrs(&meta.final_url).await
     } else if !is_proxied && remote_addr.is_none() {
         resolve_interleaved_addrs(&meta.final_url).await

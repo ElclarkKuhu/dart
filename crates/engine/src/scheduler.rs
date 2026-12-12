@@ -418,7 +418,7 @@ struct RttTask(Option<tokio::task::JoinHandle<()>>);
 impl RttTask {
     async fn finish(mut self) {
         if let Some(handle) = self.0.take() {
-            let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
+            let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
         }
     }
 }
@@ -539,6 +539,24 @@ pub async fn run_http_download(
             return Ok(final_path);
         }
         if probe.supports_range {
+            if !resuming
+                && total_size <= crate::http::SMALL_FILE_FAST_PATH_BYTES
+                && initial_response.is_some()
+            {
+                drop(warm_client);
+                return run_single_stream(
+                    probe,
+                    initial_response,
+                    rtt_updater,
+                    filename,
+                    effective_headers,
+                    save_dir,
+                    global_limiter,
+                    control,
+                    snapshot,
+                )
+                .await;
+            }
             drop(initial_response);
             return run_multi_socket(
                 url,
@@ -617,12 +635,16 @@ async fn run_multi_socket(
     }
 
     let missing_gaps = initial_ranges.missing_gaps(total_size);
-    let initial_target = if total_size < 1024 * 1024 {
+    const MEDIUM_FILE_2CONN_MAX_BYTES: u64 = 8 * 1024 * 1024;
+    const MEDIUM_FILE_4CONN_MAX_BYTES: u64 = 32 * 1024 * 1024;
+    let initial_target = if total_size <= crate::http::SMALL_FILE_FAST_PATH_BYTES {
         1
-    } else if total_size < 4 * 1024 * 1024 {
+    } else if total_size <= MEDIUM_FILE_2CONN_MAX_BYTES {
         max_connections.min(2).max(1)
-    } else {
+    } else if total_size <= MEDIUM_FILE_4CONN_MAX_BYTES {
         max_connections.min(4).max(1)
+    } else {
+        max_connections.min(6).max(1)
     };
     let host = url::Url::parse(&probe.final_url)
         .ok()

@@ -209,6 +209,9 @@ impl MetaCheckpoint {
 
 /// Single-file positional writer that writes directly into one `.dart.part` file
 /// without splitting into separate temp chunk files (zero 2x disk overhead).
+/// Only set NTFS sparse attribute for files larger than 2 MiB (small files write sequentially).
+const SPARSE_MIN_BYTES: u64 = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct PositionalWriter {
     file: Arc<File>,
@@ -217,6 +220,7 @@ pub struct PositionalWriter {
     final_dir: PathBuf,
     filename: String,
     written_bytes: Arc<AtomicU64>,
+    marked_sparse: bool,
 }
 
 impl PositionalWriter {
@@ -252,9 +256,14 @@ impl PositionalWriter {
             .open(&part_path)
             .with_context(|| format!("Failed to open part file {}", part_path.display()))?;
 
+        let mut marked_sparse = false;
         if let Some(size) = total_size {
-            if let Err(err) = set_ntfs_sparse(&file, true) {
-                warn!("Could not mark {} sparse: {}", part_path.display(), err);
+            if size > SPARSE_MIN_BYTES {
+                if let Err(err) = set_ntfs_sparse(&file, true) {
+                    warn!("Could not mark {} sparse: {}", part_path.display(), err);
+                } else {
+                    marked_sparse = true;
+                }
             }
             let current_len = file.metadata()?.len();
             if current_len != size {
@@ -271,6 +280,7 @@ impl PositionalWriter {
             final_dir: save_dir.to_path_buf(),
             filename: filename.to_string(),
             written_bytes: Arc::new(AtomicU64::new(0)),
+            marked_sparse,
         })
     }
 
@@ -321,8 +331,10 @@ impl PositionalWriter {
     }
 
     pub fn finalize_with_overwrite(self, overwrite: bool) -> Result<PathBuf> {
-        if let Err(err) = set_ntfs_sparse(&self.file, false) {
-            warn!("Could not clear NTFS sparse attribute (best-effort): {}", err);
+        if self.marked_sparse {
+            if let Err(err) = set_ntfs_sparse(&self.file, false) {
+                warn!("Could not clear NTFS sparse attribute (best-effort): {}", err);
+            }
         }
         drop(self.file);
 
