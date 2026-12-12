@@ -9,20 +9,21 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{
     Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{
     ITaskbarList3, TBPF_ERROR, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TBPFLAG, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowPos, ShowWindow,
 };
 use windows::core::PCWSTR;
 
@@ -258,6 +259,52 @@ fn window_hwnd(window: &gpui_kit::Window) -> Option<HWND> {
         return None;
     };
     Some(HWND(win32.hwnd.get() as *mut std::ffi::c_void))
+}
+
+const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\ElclarkKuhu.Dart.SingleInstance";
+
+/// OS-level named mutex guard ensuring at most one Dart GUI instance runs per user session.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// Acquires the single-instance named mutex.
+    /// Returns `None` if another Dart instance already holds it.
+    pub fn acquire() -> Option<Self> {
+        let wide: Vec<u16> = SINGLE_INSTANCE_MUTEX_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            match CreateMutexW(None, false, PCWSTR(wide.as_ptr())) {
+                Ok(handle) => {
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        let _ = CloseHandle(handle);
+                        None
+                    } else {
+                        Some(Self { handle })
+                    }
+                }
+                Err(_) => None,
+            }
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Grants foreground focus permission so an already-running Dart instance can raise its window.
+pub fn allow_foreground_handoff() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
 }
 
 /// Hides a GPUI window (e.g. so Dart stays running in the system tray).

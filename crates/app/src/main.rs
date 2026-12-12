@@ -83,9 +83,30 @@ fn main() {
 
     let launch = parse_launch_args(&args);
     let data_dir = dart_engine::default_data_dir();
-    if try_forward_to_running_instance(&data_dir, &launch) {
-        std::process::exit(0);
-    }
+
+    let _single_instance_guard = match platform::SingleInstanceGuard::acquire() {
+        Some(guard) => {
+            // Fallback check for non-Windows or an older running instance without the mutex.
+            if try_forward_to_running_instance(&data_dir, &launch) {
+                std::process::exit(0);
+            }
+            guard
+        }
+        None => {
+            // Another Dart instance already holds the OS mutex (or is still booting its IPC server).
+            // Grant foreground focus permission and retry forwarding until it is ready, then exit.
+            if !launch.background {
+                platform::allow_foreground_handoff();
+            }
+            for _ in 0..25 {
+                if try_forward_to_running_instance(&data_dir, &launch) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            std::process::exit(0);
+        }
+    };
 
     std::thread::spawn(dart_engine::updater::cleanup_old_update_temps);
 
@@ -123,14 +144,12 @@ fn main() {
         });
     }
 
+    let ipc_data_dir = manager.data_dir().clone();
     {
-        let data_dir = manager.data_dir().clone();
         let bridge = Arc::clone(&ipc_bridge);
-        rt.spawn(async move {
-            if let Err(err) = ipc::start_ipc_server(data_dir, bridge).await {
-                tracing::error!("Failed to start IPC server: {}", err);
-            }
-        });
+        if let Err(err) = rt.block_on(ipc::start_ipc_server(ipc_data_dir.clone(), bridge)) {
+            tracing::error!("Failed to start IPC server: {}", err);
+        }
     }
 
     let dark_mode = manager.settings().dark_mode;
@@ -189,6 +208,8 @@ fn main() {
             })
             .expect("Failed to open Dart main window");
         });
+
+    ipc::remove_ipc_file(&ipc_data_dir);
 }
 
 #[cfg(test)]

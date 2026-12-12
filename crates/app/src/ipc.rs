@@ -69,12 +69,18 @@ pub async fn start_ipc_server(data_dir: PathBuf, bridge: Arc<IpcBridge>) -> Resu
 
     std::fs::create_dir_all(&data_dir)?;
     let ipc_path = data_dir.join("ipc.json");
+    let tmp_path = data_dir.join(format!("ipc.{}.tmp", std::process::id()));
     let info = IpcInfoFile {
         port,
         token: token.clone(),
         pid: std::process::id(),
     };
-    std::fs::write(&ipc_path, serde_json::to_vec_pretty(&info)?)?;
+    let encoded = serde_json::to_vec_pretty(&info)?;
+    std::fs::write(&tmp_path, &encoded)?;
+    if std::fs::rename(&tmp_path, &ipc_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        std::fs::write(&ipc_path, &encoded)?;
+    }
     info!("Dart IPC server listening on 127.0.0.1:{}", port);
 
     tokio::spawn(async move {
@@ -108,6 +114,18 @@ pub async fn start_ipc_server(data_dir: PathBuf, bridge: Arc<IpcBridge>) -> Resu
     });
 
     Ok(())
+}
+
+/// Removes `ipc.json` on clean shutdown if it still belongs to the current process.
+pub fn remove_ipc_file(data_dir: &std::path::Path) {
+    let ipc_path = data_dir.join("ipc.json");
+    if let Ok(raw) = std::fs::read(&ipc_path) {
+        if let Ok(info) = serde_json::from_slice::<IpcInfoFile>(&raw) {
+            if info.pid == std::process::id() {
+                let _ = std::fs::remove_file(&ipc_path);
+            }
+        }
+    }
 }
 
 /// Attempts to send a single IPC command to an already-running Dart desktop instance.
