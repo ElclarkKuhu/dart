@@ -409,6 +409,8 @@ pub struct DownloadSnapshot {
     pub downloaded_bytes: u64,
     pub instant_speed_bps: u64,
     pub avg_speed_bps: u64,
+    #[serde(default)]
+    pub disk_io_bps: u64,
     pub eta_secs: Option<u64>,
     pub resumable: bool,
     pub active_connections: u8,
@@ -622,4 +624,184 @@ pub struct StreamProbe {
     pub suggested_filename: String,
     pub variants: Vec<StreamVariant>,
     pub is_live: bool,
+}
+
+/// Adaptive dual-timescale telemetry estimator for smooth speed, steady session
+/// averages, disk I/O rate, and hysteresis-stabilized ETA predictions.
+#[derive(Debug, Clone)]
+pub struct SmartTelemetry {
+    fast_ewma: f64,
+    eta_ewma: f64,
+    avg_ewma: f64,
+    disk_ewma: f64,
+    active_secs: f64,
+    integrated_bytes: f64,
+    stalled_secs: f64,
+    eta_step_accum: f64,
+    last_eta: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TelemetrySample {
+    pub instant_bps: u64,
+    pub avg_bps: u64,
+    pub disk_io_bps: u64,
+    pub eta_secs: Option<u64>,
+}
+
+impl Default for SmartTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SmartTelemetry {
+    pub fn new() -> Self {
+        Self {
+            fast_ewma: 0.0,
+            eta_ewma: 0.0,
+            avg_ewma: 0.0,
+            disk_ewma: 0.0,
+            active_secs: 0.0,
+            integrated_bytes: 0.0,
+            stalled_secs: 0.0,
+            eta_step_accum: 0.0,
+            last_eta: None,
+        }
+    }
+
+    pub fn update(
+        &mut self,
+        dt_secs: f64,
+        raw_speed_bps: u64,
+        remaining_bytes: Option<u64>,
+        disk_delta_bytes: u64,
+    ) -> TelemetrySample {
+        let dt = dt_secs.clamp(0.01, 5.0);
+        let raw = raw_speed_bps as f64;
+
+        // Time-constant alpha = 1 - exp(-dt / tau)
+        let alpha_fast = 1.0 - (-dt / 1.5).exp();
+        let alpha_eta = 1.0 - (-dt / 15.0).exp();
+        let alpha_avg = 1.0 - (-dt / 6.0).exp();
+        let alpha_disk = 1.0 - (-dt / 1.5).exp();
+
+        if self.active_secs == 0.0 && raw > 0.0 {
+            self.fast_ewma = raw;
+            self.eta_ewma = raw;
+            self.avg_ewma = raw;
+        } else {
+            self.fast_ewma += alpha_fast * (raw - self.fast_ewma);
+            self.eta_ewma += alpha_eta * (raw - self.eta_ewma);
+        }
+
+        let raw_disk = disk_delta_bytes as f64 / dt;
+        if self.active_secs == 0.0 && raw_disk > 0.0 {
+            self.disk_ewma = raw_disk;
+        } else {
+            self.disk_ewma += alpha_disk * (raw_disk - self.disk_ewma);
+        }
+
+        self.active_secs += dt;
+        self.integrated_bytes += raw * dt;
+        let session_avg = self.integrated_bytes / self.active_secs.max(0.1);
+        self.avg_ewma += alpha_avg * (session_avg - self.avg_ewma);
+
+        if raw_speed_bps < 512 {
+            self.stalled_secs += dt;
+        } else {
+            self.stalled_secs = 0.0;
+        }
+
+        let instant_bps = self.fast_ewma.max(0.0).round() as u64;
+        let avg_bps = self.avg_ewma.max(0.0).round() as u64;
+        let disk_io_bps = self.disk_ewma.max(0.0).round() as u64;
+
+        let eta_secs = match remaining_bytes {
+            Some(0) => {
+                self.last_eta = Some(0);
+                Some(0)
+            }
+            Some(rem) => {
+                if self.stalled_secs >= 5.0 {
+                    self.last_eta = None;
+                    None
+                } else {
+                    let basis = if self.active_secs >= 3.0 && self.eta_ewma > 512.0 {
+                        0.7 * self.eta_ewma + 0.3 * self.avg_ewma
+                    } else if self.fast_ewma > 512.0 {
+                        self.fast_ewma
+                    } else {
+                        self.eta_ewma
+                    };
+                    if basis > 512.0 {
+                        let raw_eta = (rem as f64 / basis).round().max(1.0) as u64;
+                        let smoothed = match self.last_eta {
+                            Some(prev) if prev > 0 => {
+                                let tol = (prev / 33).max(2); // ~3% hysteresis band
+                                if raw_eta.abs_diff(prev) <= tol {
+                                    // Drift gently by at most 1s per elapsed second so countdown stays natural
+                                    self.eta_step_accum += dt;
+                                    if raw_eta < prev && self.eta_step_accum >= 1.0 {
+                                        self.eta_step_accum -= 1.0;
+                                        prev - 1
+                                    } else {
+                                        prev
+                                    }
+                                } else {
+                                    // Blend large jumps toward new estimate (time-scaled so 50ms & 250ms loops behave consistently)
+                                    self.eta_step_accum = 0.0;
+                                    let blend = 1.0 - (-dt / 1.5).exp();
+                                    let blended = prev as f64 + blend * (raw_eta as f64 - prev as f64);
+                                    blended.round().max(1.0) as u64
+                                }
+                            }
+                            _ => raw_eta,
+                        };
+                        self.last_eta = Some(smoothed);
+                        Some(smoothed)
+                    } else {
+                        self.last_eta
+                    }
+                }
+            }
+            None => None,
+        };
+
+        TelemetrySample {
+            instant_bps,
+            avg_bps,
+            disk_io_bps,
+            eta_secs,
+        }
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn smart_telemetry_smooths_eta_and_detects_stall() {
+        let mut t = SmartTelemetry::new();
+        // Steady 10 MB/s with 100 MB remaining -> ~10s ETA
+        let s1 = t.update(1.0, 10_000_000, Some(100_000_000), 10_000_000);
+        assert_eq!(s1.eta_secs, Some(10));
+        assert_eq!(s1.disk_io_bps, 10_000_000);
+
+        // Brief dip to 1 MB/s for 0.25s should NOT whip ETA to 100s
+        let s2 = t.update(0.25, 1_000_000, Some(99_750_000), 0);
+        assert!(
+            s2.eta_secs.unwrap() <= 15,
+            "ETA jumped too far on brief dip: {:?}",
+            s2.eta_secs
+        );
+
+        // Sustained 5+ second stall clears ETA to None
+        let mut stalled = s2;
+        for _ in 0..25 {
+            stalled = t.update(0.25, 0, Some(99_750_000), 0);
+        }
+        assert_eq!(stalled.eta_secs, None);
+    }
 }

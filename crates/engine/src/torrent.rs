@@ -30,7 +30,7 @@ use std::num::NonZeroU32;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
@@ -381,6 +381,7 @@ fn clamp_max_peers(max_peers: u32) -> usize {
 
 trait FlushableStorage: Send + Sync {
     fn flush_all(&self) -> Result<()>;
+    fn disk_io_bytes(&self) -> u64;
 }
 
 /// Tracks weak references to active buffered torrent storages so Dart can flush dirty
@@ -410,6 +411,15 @@ impl FlushRegistry {
                 warn!(info_hash, "Failed flushing torrent write cache: {err:#}");
             }
         }
+    }
+
+    fn disk_io_bytes(&self, info_hash: &str) -> u64 {
+        let target = {
+            let map = self.entries.lock();
+            map.get(&info_hash.to_ascii_lowercase())
+                .and_then(|w| w.upgrade())
+        };
+        target.map(|s| s.disk_io_bytes()).unwrap_or(0)
     }
 }
 
@@ -444,6 +454,7 @@ struct WriteBackCache {
     max_extent_bytes: usize,
     flush_lock: Mutex<()>,
     state: Mutex<CacheState>,
+    disk_io_bytes: AtomicU64,
 }
 
 impl WriteBackCache {
@@ -457,12 +468,22 @@ impl WriteBackCache {
             max_extent_bytes: max_extent_bytes.max(1),
             flush_lock: Mutex::new(()),
             state: Mutex::new(CacheState::default()),
+            disk_io_bytes: AtomicU64::new(0),
         }
     }
 
     #[cfg(test)]
     fn dirty_bytes(&self) -> usize {
         self.state.lock().dirty_bytes
+    }
+
+    fn needs_soft_flush(&self) -> bool {
+        if self.budget_bytes == 0 {
+            return false;
+        }
+        let soft_limit = (self.budget_bytes / 4).saturating_mul(3);
+        let st = self.state.lock();
+        soft_limit > 0 && st.dirty_bytes >= soft_limit
     }
 
     fn read_through<S: TorrentStorage>(
@@ -476,7 +497,9 @@ impl WriteBackCache {
             return Ok(());
         }
         if self.budget_bytes == 0 {
-            return inner.pread_exact(file_id, offset, buf);
+            inner.pread_exact(file_id, offset, buf)?;
+            self.disk_io_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            return Ok(());
         }
 
         let gaps = {
@@ -511,6 +534,8 @@ impl WriteBackCache {
                 offset.saturating_add(g_start as u64),
                 &mut buf[g_start..g_end],
             )?;
+            self.disk_io_bytes
+                .fetch_add((g_end - g_start) as u64, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -528,16 +553,20 @@ impl WriteBackCache {
         }
         if self.budget_bytes == 0 {
             if slices.len() == 2 {
-                return inner.pwrite_all_vectored(
+                let n = inner.pwrite_all_vectored(
                     file_id,
                     offset,
                     [IoSlice::new(slices[0]), IoSlice::new(slices[1])],
-                );
+                )?;
+                self.disk_io_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                return Ok(n);
             }
             let mut cur = offset;
             for slice in slices {
                 if !slice.is_empty() {
                     inner.pwrite_all(file_id, cur, slice)?;
+                    self.disk_io_bytes
+                        .fetch_add(slice.len() as u64, Ordering::Relaxed);
                     cur = cur.saturating_add(slice.len() as u64);
                 }
             }
@@ -569,10 +598,9 @@ impl WriteBackCache {
         let soft_limit = (hard_limit / 4).saturating_mul(3);
         let low_watermark = hard_limit / 2;
 
+        let _ = (soft_limit, dirty_now);
         if total_buffered >= hard_limit {
             self.flush_to_watermark(inner, low_watermark, true)?;
-        } else if soft_limit > 0 && dirty_now >= soft_limit {
-            self.flush_to_watermark(inner, low_watermark, false)?;
         }
 
         Ok(total_len)
@@ -721,6 +749,8 @@ impl WriteBackCache {
         for (idx, (fid, off, data)) in batch.iter().enumerate() {
             match inner.pwrite_all(*fid, *off, data.as_slice()) {
                 Ok(()) => {
+                    self.disk_io_bytes
+                        .fetch_add(data.len() as u64, Ordering::Relaxed);
                     let mut st = self.state.lock();
                     remove_flushing_entry(&mut st, *fid, *off, data.len());
                 }
@@ -1034,6 +1064,7 @@ fn insert_write(
 struct BufferedCore<S: TorrentStorage> {
     inner: S,
     cache: WriteBackCache,
+    bg_flush_in_flight: AtomicBool,
 }
 
 impl<S: TorrentStorage> BufferedCore<S> {
@@ -1041,6 +1072,7 @@ impl<S: TorrentStorage> BufferedCore<S> {
         Self {
             inner,
             cache: WriteBackCache::new(budget_bytes),
+            bg_flush_in_flight: AtomicBool::new(false),
         }
     }
 
@@ -1049,6 +1081,33 @@ impl<S: TorrentStorage> BufferedCore<S> {
         Self {
             inner,
             cache: WriteBackCache::with_max_extent(budget_bytes, max_extent_bytes),
+            bg_flush_in_flight: AtomicBool::new(false),
+        }
+    }
+}
+
+impl<S: TorrentStorage + 'static> BufferedCore<S> {
+    fn maybe_spawn_bg_flush(self: &Arc<Self>) {
+        if !self.cache.needs_soft_flush() {
+            return;
+        }
+        if self
+            .bg_flush_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let core = Arc::clone(self);
+        let low = core.cache.budget_bytes / 2;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                let _ = core.cache.flush_to_watermark(&core.inner, low, false);
+                core.bg_flush_in_flight.store(false, Ordering::Release);
+            });
+        } else {
+            let _ = self.cache.flush_to_watermark(&self.inner, low, false);
+            self.bg_flush_in_flight.store(false, Ordering::Release);
         }
     }
 }
@@ -1056,6 +1115,10 @@ impl<S: TorrentStorage> BufferedCore<S> {
 impl<S: TorrentStorage> FlushableStorage for BufferedCore<S> {
     fn flush_all(&self) -> Result<()> {
         self.cache.flush_all(&self.inner)
+    }
+
+    fn disk_io_bytes(&self) -> u64 {
+        self.cache.disk_io_bytes.load(Ordering::Relaxed)
     }
 }
 
@@ -1206,6 +1269,7 @@ impl<S: TorrentStorage + 'static> TorrentStorage for DartSparseStorage<S> {
         self.core
             .cache
             .write_slices(&self.core.inner, file_id, offset, &[buf])?;
+        self.core.maybe_spawn_bg_flush();
         Ok(())
     }
 
@@ -1215,9 +1279,12 @@ impl<S: TorrentStorage + 'static> TorrentStorage for DartSparseStorage<S> {
         offset: u64,
         bufs: [IoSlice<'_>; 2],
     ) -> Result<usize> {
-        self.core
+        let n = self
+            .core
             .cache
-            .write_slices(&self.core.inner, file_id, offset, &[&bufs[0], &bufs[1]])
+            .write_slices(&self.core.inner, file_id, offset, &[&bufs[0], &bufs[1]])?;
+        self.core.maybe_spawn_bg_flush();
+        Ok(n)
     }
 
     fn remove_file(&self, file_id: usize, filename: &Path) -> Result<()> {
@@ -1458,6 +1525,10 @@ impl TorrentRuntime {
 
     fn flush_torrent_cache(&self, info_hash: &str) {
         self.flush_registry.flush_torrent(info_hash);
+    }
+
+    fn torrent_disk_io_bytes(&self, info_hash: &str) -> u64 {
+        self.flush_registry.disk_io_bytes(info_hash)
     }
 
     /// Applies updated global/torrent rate limits and write-cache budget synchronously.
@@ -2020,11 +2091,14 @@ pub async fn run_torrent_download(
     persist_cb();
 
     // 5. Telemetry & lifecycle loop
-    let started_at = Instant::now();
+    let _started_at = Instant::now();
     let handle_info_hash = handle.info_hash().as_string();
-    let initial_progress = handle.stats().progress_bytes;
+    let _initial_progress = handle.stats().progress_bytes;
     let mut last_session_uploaded = handle.stats().uploaded_bytes;
     let mut last_history_tick = Instant::now();
+    let mut last_telemetry_tick = Instant::now();
+    let mut last_disk_bytes = runtime.torrent_disk_io_bytes(&handle_info_hash);
+    let mut telemetry = crate::types::SmartTelemetry::new();
     let mut last_persist_tick = Instant::now();
     let mut last_peer_tick: Option<Instant> = None;
     let mut peer_tracker = PeerSpeedTracker::default();
@@ -2120,21 +2194,20 @@ pub async fn run_torrent_download(
             })
             .unwrap_or((0, 0, 0));
 
-        let eta_secs = if stats.finished {
-            None
+        let t_dt = last_telemetry_tick.elapsed().as_secs_f64();
+        last_telemetry_tick = Instant::now();
+        let cur_disk = runtime.torrent_disk_io_bytes(&handle_info_hash);
+        let disk_delta = cur_disk.saturating_sub(last_disk_bytes);
+        last_disk_bytes = cur_disk;
+        let rem_bytes = if stats.finished {
+            Some(0)
+        } else if stats.total_bytes >= stats.progress_bytes {
+            Some(stats.total_bytes - stats.progress_bytes)
         } else {
-            live_handle
-                .as_ref()
-                .and_then(|l| l.down_speed_estimator().time_remaining())
-                .map(|d| d.as_secs())
-                .or_else(|| {
-                    if down_bps > 0 && stats.total_bytes > stats.progress_bytes {
-                        Some((stats.total_bytes - stats.progress_bytes) / down_bps)
-                    } else {
-                        None
-                    }
-                })
+            None
         };
+        let t_sample = telemetry.update(t_dt, down_bps, rem_bytes, disk_delta);
+        let eta_secs = if stats.finished { None } else { t_sample.eta_secs };
 
         let ratio_denom = if stats.progress_bytes > 0 {
             stats.progress_bytes
@@ -2192,16 +2265,13 @@ pub async fn run_torrent_download(
             None
         };
 
-        let elapsed_secs = started_at.elapsed().as_secs_f64().max(0.1);
-        let session_delta = stats.progress_bytes.saturating_sub(initial_progress);
-        let avg_bps = (session_delta as f64 / elapsed_secs) as u64;
-
         let effective_policy = {
             let mut snap = snapshot.write();
             snap.total_bytes = Some(stats.total_bytes);
             snap.downloaded_bytes = stats.progress_bytes;
-            snap.instant_speed_bps = down_bps;
-            snap.avg_speed_bps = avg_bps;
+            snap.instant_speed_bps = t_sample.instant_bps;
+            snap.avg_speed_bps = t_sample.avg_bps;
+            snap.disk_io_bps = t_sample.disk_io_bps;
             snap.eta_secs = eta_secs;
             snap.active_connections = peers_connected.min(u8::MAX as u32) as u8;
             snap.target_connections = snap.active_connections;
@@ -2211,7 +2281,7 @@ pub async fn run_torrent_download(
                 if snap.speed_history.len() >= 120 {
                     snap.speed_history.remove(0);
                 }
-                snap.speed_history.push(down_bps);
+                snap.speed_history.push(t_sample.instant_bps);
             }
 
             if let Some((ranges, done_pieces)) = bitfield_result {
@@ -2278,12 +2348,16 @@ pub async fn run_torrent_download(
             };
 
             if should_finish {
-                let _ = session.pause(&handle).await;
+                let tid = handle.id();
+                drop(live_handle);
+                drop(handle);
+                let _ = session.delete(TorrentIdOrHash::Id(tid), false).await;
                 {
                     let mut snap = snapshot.write();
                     snap.status = DownloadStatus::Completed;
                     snap.downloaded_bytes = stats.total_bytes;
                     snap.instant_speed_bps = 0;
+                    snap.disk_io_bps = 0;
                     snap.active_connections = 0;
                     snap.eta_secs = None;
                     if snap.completed_at.is_none() {

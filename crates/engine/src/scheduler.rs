@@ -530,6 +530,7 @@ pub async fn run_http_download(
                 snap.save_path = final_path.clone();
                 snap.downloaded_bytes = 0;
                 snap.instant_speed_bps = 0;
+                snap.disk_io_bps = 0;
                 snap.eta_secs = Some(0);
                 snap.active_connections = 0;
                 snap.workers.clear();
@@ -605,7 +606,8 @@ async fn run_multi_socket(
             snap.save_path = final_path.clone();
             snap.downloaded_bytes = total_size;
             snap.instant_speed_bps = 0;
-            snap.eta_secs = Some(0);
+            snap.disk_io_bps = 0;
+        snap.eta_secs = Some(0);
             snap.active_connections = 0;
             snap.workers.clear();
             snap.completed_ranges = vec![(0, total_size)];
@@ -683,9 +685,11 @@ async fn run_multi_socket(
     aimd_samples.push_back((start_instant, initial_bytes));
     let mut short_samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(32);
     short_samples.push_back((start_instant, initial_bytes));
-    let mut rolling_samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(240);
-    rolling_samples.push_back((start_instant, initial_bytes));
     let mut history_ring: VecDeque<u64> = VecDeque::from(vec![0u64; 120]);
+    let disk_counter = coord.writer.disk_written_counter();
+    let mut last_disk_bytes = disk_counter.load(Ordering::Relaxed);
+    let mut last_telemetry_tick = Instant::now();
+    let mut telemetry = crate::types::SmartTelemetry::new();
 
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -831,47 +835,22 @@ async fn run_multi_socket(
             ewma_speed * 0.72 + window_1s_bps * 0.28
         };
 
-        // 10-second rolling window for steady average & ETA
-        rolling_samples.push_back((now, live_total));
-        while rolling_samples.len() > 2 {
-            if let Some((t, _)) = rolling_samples.front() {
-                if now.duration_since(*t) > Duration::from_secs(10) {
-                    rolling_samples.pop_front();
-                } else {
-                    break;
-                }
-            }
-        }
-        let avg_bps = if let Some((oldest_t, oldest_b)) = rolling_samples.front() {
-            let span = now.duration_since(*oldest_t).as_secs_f64();
-            if span >= 0.2 {
-                ((live_total.saturating_sub(*oldest_b)) as f64 / span) as u64
-            } else {
-                ewma_speed as u64
-            }
-        } else {
-            ewma_speed as u64
-        };
-
         let instant_bps = ewma_speed.max(0.0) as u64;
         if history_ring.len() >= 120 {
             history_ring.pop_front();
         }
         history_ring.push_back(instant_bps);
 
+        let t_dt = now.duration_since(last_telemetry_tick).as_secs_f64();
+        last_telemetry_tick = now;
+        let cur_disk = disk_counter.load(Ordering::Relaxed);
+        let disk_delta = cur_disk.saturating_sub(last_disk_bytes);
+        last_disk_bytes = cur_disk;
         let remaining = total_size.saturating_sub(live_total);
-        let eta_basis = if now.duration_since(start_instant) >= Duration::from_millis(1500)
-            && avg_bps > 1024
-        {
-            avg_bps
-        } else {
-            instant_bps
-        };
-        let eta_secs = if eta_basis > 1024 {
-            Some(remaining / eta_basis)
-        } else {
-            None
-        };
+        let t_sample = telemetry.update(t_dt, instant_bps, Some(remaining), disk_delta);
+        let avg_bps = t_sample.avg_bps;
+        let disk_io_bps = t_sample.disk_io_bps;
+        let eta_secs = t_sample.eta_secs;
 
         let committed_ver = coord.committed_version.load(Ordering::Acquire);
         let updated_ranges = if committed_ver != last_snap_committed_ver {
@@ -886,6 +865,7 @@ async fn run_multi_socket(
             snap.downloaded_bytes = live_total;
             snap.instant_speed_bps = instant_bps;
             snap.avg_speed_bps = avg_bps;
+            snap.disk_io_bps = disk_io_bps;
             snap.eta_secs = eta_secs;
             snap.active_connections = active_workers as u8;
             snap.target_connections = coord.target_connections.load(Ordering::Acquire);
@@ -1070,6 +1050,7 @@ async fn run_multi_socket(
         snap.save_path = final_path.clone();
         snap.downloaded_bytes = total_size;
         snap.instant_speed_bps = 0;
+        snap.disk_io_bps = 0;
         snap.eta_secs = Some(0);
         snap.active_connections = 0;
         snap.workers.clear();
@@ -1504,9 +1485,10 @@ async fn run_single_stream(
     let mut last_tick = Instant::now();
     let mut short_samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(32);
     short_samples.push_back((start_instant, 0));
-    let mut rolling_samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(240);
-    rolling_samples.push_back((start_instant, 0));
     let mut history_ring: VecDeque<u64> = VecDeque::from(vec![0u64; 120]);
+    let disk_counter = writer.disk_written_counter();
+    let mut last_disk_bytes = disk_counter.load(Ordering::Relaxed);
+    let mut telemetry = crate::types::SmartTelemetry::new();
 
     loop {
         if control.is_stopping() {
@@ -1595,48 +1577,24 @@ async fn run_single_stream(
                 ewma_speed * 0.72 + win_1s * 0.28
             };
 
-            rolling_samples.push_back((now, written));
-            while rolling_samples.len() > 2 {
-                if let Some((t, _)) = rolling_samples.front() {
-                    if now.duration_since(*t) > Duration::from_secs(10) {
-                        rolling_samples.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let avg_bps = if let Some((old_t, old_b)) = rolling_samples.front() {
-                let span = now.duration_since(*old_t).as_secs_f64();
-                if span >= 0.2 {
-                    ((written.saturating_sub(*old_b)) as f64 / span) as u64
-                } else {
-                    ewma_speed as u64
-                }
-            } else {
-                ewma_speed as u64
-            };
-
-            let inst = ewma_speed.max(0.0) as u64;
+                let inst = ewma_speed.max(0.0) as u64;
             if history_ring.len() >= 120 {
                 history_ring.pop_front();
             }
             history_ring.push_back(inst);
 
-            let eta_basis = if now.duration_since(start_instant) >= Duration::from_millis(1500)
-                && avg_bps > 1024
-            {
-                avg_bps
-            } else {
-                inst
-            };
+            let cur_disk = disk_counter.load(Ordering::Relaxed);
+            let disk_delta = cur_disk.saturating_sub(last_disk_bytes);
+            last_disk_bytes = cur_disk;
+            let remaining = probe.total_size.map(|tot| tot.saturating_sub(written));
+            let t_sample = telemetry.update(dt, inst, remaining, disk_delta);
 
             let mut snap = snapshot.write();
             snap.downloaded_bytes = written;
             snap.instant_speed_bps = inst;
-            snap.avg_speed_bps = avg_bps;
-            snap.eta_secs = probe
-                .total_size
-                .and_then(|tot| (eta_basis > 1024).then(|| tot.saturating_sub(written) / eta_basis));
+            snap.avg_speed_bps = t_sample.avg_bps;
+            snap.disk_io_bps = t_sample.disk_io_bps;
+            snap.eta_secs = t_sample.eta_secs;
             snap.active_connections = 1;
             snap.target_connections = 1;
             snap.speed_history.clear();
@@ -1688,6 +1646,7 @@ async fn run_single_stream(
     snap.total_bytes = Some(written);
     snap.downloaded_bytes = written;
     snap.instant_speed_bps = 0;
+    snap.disk_io_bps = 0;
     snap.eta_secs = Some(0);
     snap.active_connections = 0;
     snap.completed_ranges = vec![(0, written)];

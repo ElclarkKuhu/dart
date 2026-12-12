@@ -1280,6 +1280,7 @@ async fn download_segment_batch(
     let mut cp_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut history: VecDeque<u64> = VecDeque::from(vec![0u64; 120]);
     let mut ewma = 0.0f64;
+    let mut telemetry = crate::types::SmartTelemetry::new();
 
     loop {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1303,12 +1304,20 @@ async fn download_segment_batch(
         history.push_back(inst);
 
         let d = done_count.load(Ordering::Relaxed);
+        let est_remaining = if d > 0 && total >= d {
+            Some(((b as f64 / d as f64) * (total - d) as f64) as u64)
+        } else {
+            None
+        };
+        let t_sample = telemetry.update(dt, inst, est_remaining, delta);
         let active_now = handles.iter().filter(|h| !h.is_finished()).count() as u8;
         {
             let mut snap = snapshot.write();
             snap.downloaded_bytes = b;
             snap.instant_speed_bps = inst;
-            snap.avg_speed_bps = inst;
+            snap.avg_speed_bps = t_sample.avg_bps;
+            snap.disk_io_bps = t_sample.disk_io_bps;
+            snap.eta_secs = t_sample.eta_secs;
             snap.active_connections = active_now;
             snap.segments_done = Some(d);
             snap.speed_history.clear();
@@ -1582,6 +1591,7 @@ fn mark_stream_complete(snapshot: &RwLock<DownloadSnapshot>, final_path: &Path) 
     snap.total_bytes = Some(file_size);
     snap.downloaded_bytes = file_size;
     snap.instant_speed_bps = 0;
+    snap.disk_io_bps = 0;
     snap.eta_secs = Some(0);
     snap.active_connections = 0;
     snap.completed_ranges = vec![(0, file_size)];

@@ -97,6 +97,7 @@ pub struct ProgressDialog {
     disp_upload_speed_bps: u64,
     disp_avg_speed_bps: u64,
     disp_peak_bps: u64,
+    disp_disk_io_bps: u64,
     disp_worker_speeds: Vec<(u32, u64)>,
     disp_eta: Option<u64>,
 
@@ -185,6 +186,7 @@ impl ProgressDialog {
             .map(|t| t.upload_speed_bps)
             .unwrap_or(0);
         let disp_avg_speed_bps = snap.as_ref().map(|s| s.avg_speed_bps).unwrap_or(0);
+        let disp_disk_io_bps = snap.as_ref().map(|s| s.disk_io_bps).unwrap_or(0);
         let disp_peak_bps = snap
             .as_ref()
             .and_then(|s| s.speed_history.iter().copied().max())
@@ -214,6 +216,7 @@ impl ProgressDialog {
             disp_upload_speed_bps,
             disp_avg_speed_bps,
             disp_peak_bps,
+            disp_disk_io_bps,
             disp_worker_speeds,
             disp_eta,
             last_counter_tick: now,
@@ -260,8 +263,9 @@ impl ProgressDialog {
             let raw_up = s.torrent.as_ref().map(|t| t.upload_speed_bps).unwrap_or(0);
             self.disp_upload_speed_bps =
                 smooth_speed(self.disp_upload_speed_bps, raw_up, status_changed);
-            self.disp_avg_speed_bps = s.avg_speed_bps;
             self.disp_peak_bps = s.speed_history.iter().copied().max().unwrap_or(0);
+            self.disp_disk_io_bps =
+                smooth_speed(self.disp_disk_io_bps, s.disk_io_bps, status_changed);
             self.disp_worker_speeds = s
                 .workers
                 .iter()
@@ -278,8 +282,15 @@ impl ProgressDialog {
             self.last_speed_tick = now;
         }
 
-        if status_changed || now.duration_since(self.last_eta_tick) >= Duration::from_millis(330) {
+        if status_changed || now.duration_since(self.last_eta_tick) >= Duration::from_millis(450) {
             self.disp_eta = s.eta_secs;
+            let next_avg = smooth_speed(self.disp_avg_speed_bps, s.avg_speed_bps, status_changed);
+            if status_changed
+                || self.disp_avg_speed_bps == 0
+                || next_avg.abs_diff(self.disp_avg_speed_bps) > (self.disp_avg_speed_bps / 100).max(512)
+            {
+                self.disp_avg_speed_bps = next_avg;
+            }
             self.last_eta_tick = now;
         }
     }
@@ -572,9 +583,10 @@ impl Render for ProgressDialog {
                                     )
                                     .child(
                                         div().text_color(muted).child(format!(
-                                            "Avg {}  •  Peak {}",
+                                            "Avg {}  •  Peak {}  •  Disk {}",
                                             format_speed_dual(self.disp_avg_speed_bps),
-                                            format_speed_dual(self.disp_peak_bps)
+                                            format_speed_dual(self.disp_peak_bps),
+                                            format_speed(self.disp_disk_io_bps)
                                         )),
                                     ),
                             )
@@ -2078,6 +2090,7 @@ impl ProgressDialog {
                         )
                         .child(detail_kv("Source", snap.url.clone(), muted))
                         .child(detail_kv("Info Hash", hash_str, muted))
+                        .child(detail_kv("Disk I/O", format_speed(self.disp_disk_io_bps), muted))
                         .child(detail_kv(
                             "Swarm",
                             format!(
@@ -2174,6 +2187,7 @@ impl ProgressDialog {
                     .child(detail_kv("Server", server_str, muted))
                     .child(detail_kv("Location", location_str, muted))
                     .child(detail_kv("Latency", latency_str, muted))
+                    .child(detail_kv("Disk I/O", format_speed(self.disp_disk_io_bps), muted))
                     .child(detail_kv(
                         "Engine",
                         format!(

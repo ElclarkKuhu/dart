@@ -395,6 +395,7 @@ impl DownloadManager {
             downloaded_bytes: 0,
             instant_speed_bps: 0,
             avg_speed_bps: 0,
+            disk_io_bps: 0,
             eta_secs: None,
             resumable: kind == DownloadKind::Torrent,
             active_connections: 0,

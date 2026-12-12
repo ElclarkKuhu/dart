@@ -114,6 +114,7 @@ struct DisplayTelemetry {
     speed_bps: u64,
     upload_speed_bps: u64,
     avg_speed_bps: u64,
+    disk_io_bps: u64,
     eta_secs: Option<u64>,
     worker_speeds: Vec<(u32, u64)>,
 }
@@ -131,6 +132,7 @@ impl DisplayTelemetry {
                 .map(|t| t.upload_speed_bps)
                 .unwrap_or(0),
             avg_speed_bps: s.avg_speed_bps,
+            disk_io_bps: s.disk_io_bps,
             eta_secs: s.eta_secs,
             worker_speeds: s.workers.iter().map(|w| (w.id, w.speed_bps)).collect(),
         }
@@ -377,7 +379,7 @@ impl MainWindow {
                 let raw_up = s.torrent.as_ref().map(|t| t.upload_speed_bps).unwrap_or(0);
                 entry.upload_speed_bps =
                     smooth_speed(entry.upload_speed_bps, raw_up, status_changed);
-                entry.avg_speed_bps = s.avg_speed_bps;
+                entry.disk_io_bps = smooth_speed(entry.disk_io_bps, s.disk_io_bps, status_changed);
                 entry.worker_speeds = s
                     .workers
                     .iter()
@@ -394,6 +396,13 @@ impl MainWindow {
             }
             if update_eta || status_changed {
                 entry.eta_secs = s.eta_secs;
+                let next_avg = smooth_speed(entry.avg_speed_bps, s.avg_speed_bps, status_changed);
+                if status_changed
+                    || entry.avg_speed_bps == 0
+                    || next_avg.abs_diff(entry.avg_speed_bps) > (entry.avg_speed_bps / 100).max(512)
+                {
+                    entry.avg_speed_bps = next_avg;
+                }
             }
         }
 
@@ -1756,6 +1765,11 @@ impl MainWindow {
                                         .child(kv_row(
                                             "Average",
                                             format_speed_dual(disp.avg_speed_bps),
+                                            muted,
+                                        ))
+                                        .child(kv_row(
+                                            "Disk I/O",
+                                            format_speed(disp.disk_io_bps),
                                             muted,
                                         ))
                                         .child(kv_row(

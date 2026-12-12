@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
 #[cfg(windows)]
@@ -215,6 +216,7 @@ pub struct PositionalWriter {
     meta_path: PathBuf,
     final_dir: PathBuf,
     filename: String,
+    written_bytes: Arc<AtomicU64>,
 }
 
 impl PositionalWriter {
@@ -268,6 +270,7 @@ impl PositionalWriter {
             meta_path,
             final_dir: save_dir.to_path_buf(),
             filename: filename.to_string(),
+            written_bytes: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -277,6 +280,10 @@ impl PositionalWriter {
 
     pub fn meta_path(&self) -> &Path {
         &self.meta_path
+    }
+
+    pub fn disk_written_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.written_bytes)
     }
 
     /// Writes the entire slice at `offset` using positional I/O (safe from concurrent threads).
@@ -289,6 +296,7 @@ impl PositionalWriter {
             if written == 0 {
                 bail!("Positional write returned 0 bytes at offset {}", offset);
             }
+            self.written_bytes.fetch_add(written as u64, Ordering::Relaxed);
             offset += written as u64;
             data = &data[written..];
         }
