@@ -81,7 +81,7 @@ pub fn apply_native_theme(dark: bool, cx: &mut App) {
             c.table_active_border = hex(0x2B8CF6);
             c.table_head = hex(0x13151A);
             c.table_head_foreground = hex(0x8F97A6);
-            c.table_row_border = hex(0x232731);
+            c.table_row_border = hex(0x20242E);
 
             c.title_bar = hex(0x121419);
             c.title_bar_border = hex(0x2A2E39);
@@ -140,20 +140,20 @@ pub fn apply_native_theme(dark: bool, cx: &mut App) {
             c.button_foreground = hex(0x181B20);
 
             c.list = hex(0xFFFFFF);
-            c.list_even = hex(0xFAFBFD);
-            c.list_hover = hex(0xF2F4F8);
+            c.list_even = hex(0xF8FAFC);
+            c.list_hover = hex(0xF0F4F9);
             c.list_active = hex(0xE6F1FC);
             c.list_active_border = hex(0x94C5F4);
             c.list_head = hex(0xF3F5F8);
 
             c.table = hex(0xFFFFFF);
-            c.table_even = hex(0xFAFBFD);
-            c.table_hover = hex(0xF2F4F8);
+            c.table_even = hex(0xF8FAFC);
+            c.table_hover = hex(0xF0F4F9);
             c.table_active = hex(0xE6F1FC);
             c.table_active_border = hex(0x94C5F4);
             c.table_head = hex(0xF3F5F8);
             c.table_head_foreground = hex(0x5F6775);
-            c.table_row_border = hex(0xEBEEF3);
+            c.table_row_border = hex(0xE8ECF2);
 
             c.title_bar = hex(0xEEF1F6);
             c.title_bar_border = hex(0xE1E5EE);
