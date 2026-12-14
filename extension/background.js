@@ -1,5 +1,7 @@
 const HOST_NAME = "com.dart.host";
 const MENU_DOWNLOAD_LINK = "dart-download-link";
+const NATIVE_REQUEST_TIMEOUT_MS = 8000;
+const MAX_CACHED_URLS = 400;
 
 const DEFAULT_SETTINGS = {
   interceptDownloads: true,
@@ -8,29 +10,135 @@ const DEFAULT_SETTINGS = {
   minSizeMb: 1
 };
 
-// In-memory cache of recent request headers by URL and per-tab detected media streams
+// In-memory caches of recent request headers, response metadata, per-tab streams, and settings
 const requestHeadersByUrl = new Map();
+const responseMetaByUrl = new Map();
 const tabStreams = new Map();
 
+let cachedSettings = null;
+let settingsLoadPromise = null;
+
+function hydrateSettings() {
+  if (cachedSettings) return Promise.resolve(cachedSettings);
+  if (!settingsLoadPromise) {
+    settingsLoadPromise = chrome.storage.local
+      .get("dartSettings")
+      .then((res) => {
+        cachedSettings = { ...DEFAULT_SETTINGS, ...(res.dartSettings || {}) };
+        return cachedSettings;
+      })
+      .catch(() => {
+        cachedSettings = { ...DEFAULT_SETTINGS };
+        return cachedSettings;
+      })
+      .finally(() => {
+        settingsLoadPromise = null;
+      });
+  }
+  return settingsLoadPromise;
+}
+
+// Kick off settings hydration immediately when the service worker wakes
+void hydrateSettings();
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === "local" && changes.dartSettings) {
+    cachedSettings = { ...DEFAULT_SETTINGS, ...(changes.dartSettings.newValue || {}) };
+  }
+});
+
 async function getSettings() {
-  const res = await chrome.storage.local.get("dartSettings");
-  return { ...DEFAULT_SETTINGS, ...(res.dartSettings || {}) };
+  return cachedSettings || hydrateSettings();
+}
+
+// Persistent Native Messaging port to avoid spawning dart-native-host.exe per capture
+let nativePort = null;
+const pendingNativeQueue = [];
+
+function rejectAllPendingNative(errorMsg) {
+  while (pendingNativeQueue.length > 0) {
+    const entry = pendingNativeQueue.shift();
+    clearTimeout(entry.timer);
+    entry.resolve({ ok: false, error: errorMsg });
+  }
+}
+
+function ensureNativePort() {
+  if (nativePort) return nativePort;
+  const port = chrome.runtime.connectNative(HOST_NAME);
+  port.onMessage.addListener((response) => {
+    const entry = pendingNativeQueue.shift();
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    entry.resolve(response || { ok: false, error: "Empty response from host" });
+  });
+  port.onDisconnect.addListener(() => {
+    const errMsg = chrome.runtime.lastError?.message || "Native host disconnected";
+    if (nativePort === port) {
+      nativePort = null;
+    }
+    rejectAllPendingNative(errMsg);
+  });
+  nativePort = port;
+  return port;
 }
 
 function sendNative(payload) {
   return new Promise((resolve) => {
-    try {
-      chrome.runtime.sendNativeMessage(HOST_NAME, payload, (response) => {
-        if (chrome.runtime.lastError) {
-          resolve({ ok: false, error: chrome.runtime.lastError.message });
-        } else {
-          resolve(response || { ok: false, error: "Empty response from host" });
+    const entry = {
+      resolve,
+      timer: setTimeout(() => {
+        const idx = pendingNativeQueue.indexOf(entry);
+        if (idx !== -1) {
+          pendingNativeQueue.splice(idx, 1);
         }
-      });
-    } catch (err) {
-      resolve({ ok: false, error: String(err) });
+        if (nativePort) {
+          try {
+            nativePort.disconnect();
+          } catch {}
+          nativePort = null;
+        }
+        resolve({ ok: false, error: "Timed out waiting for Dart native host" });
+      }, NATIVE_REQUEST_TIMEOUT_MS)
+    };
+
+    const tryPost = () => {
+      const port = ensureNativePort();
+      pendingNativeQueue.push(entry);
+      try {
+        port.postMessage(payload);
+        return true;
+      } catch (err) {
+        const idx = pendingNativeQueue.indexOf(entry);
+        if (idx !== -1) {
+          pendingNativeQueue.splice(idx, 1);
+        }
+        nativePort = null;
+        return err;
+      }
+    };
+
+    const first = tryPost();
+    if (first === true) return;
+
+    // One clean reconnect attempt if the cached port was already closed
+    const second = tryPost();
+    if (second !== true) {
+      clearTimeout(entry.timer);
+      resolve({ ok: false, error: String(second) });
     }
   });
+}
+
+function setBoundedMap(map, key, value) {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  if (map.size > MAX_CACHED_URLS) {
+    const oldestKey = map.keys().next().value;
+    map.delete(oldestKey);
+  }
 }
 
 async function buildCookieHeader(url) {
@@ -139,57 +247,78 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
     if (!details.url.startsWith("http")) return;
     const hdrs = extractSafeHeaders(details.requestHeaders);
-    requestHeadersByUrl.set(details.url, { headers: hdrs, ts: Date.now() });
-    if (requestHeadersByUrl.size > 400) {
-      const oldestKey = requestHeadersByUrl.keys().next().value;
-      requestHeadersByUrl.delete(oldestKey);
-    }
+    setBoundedMap(requestHeadersByUrl, details.url, { headers: hdrs, ts: Date.now() });
   },
   { urls: ["http://*/*", "https://*/*"] },
   ["requestHeaders", "extraHeaders"]
 );
 
+async function recordDetectedStream(details, streamKind, contentType, contentLength) {
+  const settings = await getSettings();
+  if (!settings.sniffStreams) return;
+
+  const cached = requestHeadersByUrl.get(details.url);
+  const headers = { ...(cached ? cached.headers : {}) };
+  if (!headers["Cookie"] && !headers["cookie"]) {
+    const ck = await buildCookieHeader(details.url);
+    if (ck) headers["Cookie"] = ck;
+  }
+
+  let label = "Video";
+  try {
+    const parsed = new URL(details.url);
+    const last = parsed.pathname.split("/").filter(Boolean).pop();
+    if (last) label = decodeURIComponent(last).slice(0, 48);
+  } catch {}
+
+  recordTabStream(details.tabId, {
+    url: details.url,
+    kind: streamKind || "Http",
+    label,
+    contentType,
+    sizeBytes: contentLength || null,
+    headers,
+    detectedAt: Date.now()
+  });
+}
+
 chrome.webRequest.onHeadersReceived.addListener(
-  async (details) => {
-    if (details.tabId < 0 || !details.url.startsWith("http")) return;
-    const settings = await getSettings();
-    if (!settings.sniffStreams) return;
+  (details) => {
+    if (!details.url.startsWith("http")) return;
 
     let contentType = "";
     let contentLength = 0;
+    let acceptRanges = "";
+    let etag = "";
+    let lastModified = "";
     for (const h of details.responseHeaders || []) {
       const name = (h.name || "").toLowerCase();
       if (name === "content-type") contentType = h.value || "";
-      if (name === "content-length") contentLength = parseInt(h.value || "0", 10) || 0;
+      else if (name === "content-length") contentLength = parseInt(h.value || "0", 10) || 0;
+      else if (name === "accept-ranges") acceptRanges = (h.value || "").trim().toLowerCase();
+      else if (name === "etag") etag = (h.value || "").trim();
+      else if (name === "last-modified") lastModified = (h.value || "").trim();
     }
+
+    if (contentLength > 0 || acceptRanges || etag || lastModified) {
+      setBoundedMap(responseMetaByUrl, details.url, {
+        contentLength,
+        acceptRanges: acceptRanges === "bytes",
+        hasAcceptRangesHeader: Boolean(acceptRanges),
+        etag: etag || null,
+        lastModified: lastModified || null,
+        ts: Date.now()
+      });
+    }
+
+    if (details.tabId < 0) return;
+    if (cachedSettings && !cachedSettings.sniffStreams) return;
 
     const streamKind = isMediaStream(details.url, contentType);
     const directVideo = !streamKind && isDirectVideo(details.url, contentType, contentLength);
     if (!streamKind && !directVideo) return;
 
-    const cached = requestHeadersByUrl.get(details.url);
-    const headers = { ...(cached ? cached.headers : {}) };
-    if (!headers["Cookie"] && !headers["cookie"]) {
-      const ck = await buildCookieHeader(details.url);
-      if (ck) headers["Cookie"] = ck;
-    }
-
-    let label = "Video";
-    try {
-      const parsed = new URL(details.url);
-      const last = parsed.pathname.split("/").filter(Boolean).pop();
-      if (last) label = decodeURIComponent(last).slice(0, 48);
-    } catch {}
-
-    recordTabStream(details.tabId, {
-      url: details.url,
-      kind: streamKind || "Http",
-      label,
-      contentType,
-      sizeBytes: contentLength || null,
-      headers,
-      detectedAt: Date.now()
-    });
+    void recordDetectedStream(details, streamKind, contentType, contentLength);
   },
   { urls: ["http://*/*", "https://*/*"] },
   ["responseHeaders"]
@@ -212,7 +341,11 @@ async function forwardDownloadToDart({
   headers = {},
   referer = null,
   mime = null,
-  kind = null
+  kind = null,
+  totalBytes = null,
+  acceptRanges = null,
+  etag = null,
+  lastModified = null
 }) {
   const trimmedUrl = (url || "").trim();
   if (!trimmedUrl) {
@@ -239,14 +372,30 @@ async function forwardDownloadToDart({
   }
 
   const finalFilename = effectiveKind === "Torrent" ? null : filename || null;
-
-  return sendNative({
+  const payload = {
     type: "add_download",
     url: trimmedUrl,
     filename: finalFilename,
     headers: finalHeaders,
     kind: effectiveKind
-  });
+  };
+
+  if (effectiveKind === "Http") {
+    if (typeof totalBytes === "number" && totalBytes > 0) {
+      payload.total_bytes = totalBytes;
+    }
+    if (typeof acceptRanges === "boolean") {
+      payload.accept_ranges = acceptRanges;
+    }
+    if (etag) {
+      payload.etag = etag;
+    }
+    if (lastModified) {
+      payload.last_modified = lastModified;
+    }
+  }
+
+  return sendNative(payload);
 }
 
 function setupContextMenus() {
@@ -324,13 +473,27 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
     }
 
     const cached = requestHeadersByUrl.get(url) || requestHeadersByUrl.get(item.url);
+    const respMeta = responseMetaByUrl.get(url) || responseMetaByUrl.get(item.url);
+    const totalBytes =
+      item.totalBytes > 0
+        ? item.totalBytes
+        : respMeta && respMeta.contentLength > 0
+          ? respMeta.contentLength
+          : null;
+    const acceptRanges =
+      respMeta && respMeta.hasAcceptRangesHeader ? respMeta.acceptRanges : null;
+
     const res = await forwardDownloadToDart({
       url,
       filename: torrent ? null : item.filename || null,
       headers: cached ? cached.headers : {},
       referer: item.referrer || null,
       mime: item.mime || null,
-      kind: torrent ? "Torrent" : isMediaStream(url, item.mime) || "Http"
+      kind: torrent ? "Torrent" : isMediaStream(url, item.mime) || "Http",
+      totalBytes,
+      acceptRanges,
+      etag: respMeta?.etag || null,
+      lastModified: respMeta?.lastModified || null
     });
 
     if (res && res.ok) {
@@ -376,7 +539,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
     if (msg.type === "save_settings") {
-      await chrome.storage.local.set({ dartSettings: msg.settings });
+      cachedSettings = { ...DEFAULT_SETTINGS, ...(msg.settings || {}) };
+      await chrome.storage.local.set({ dartSettings: cachedSettings });
       sendResponse({ ok: true });
       return;
     }

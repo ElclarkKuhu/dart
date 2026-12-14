@@ -51,14 +51,23 @@ fn write_native_message<W: Write>(writer: &mut W, val: &Value) -> Result<()> {
     Ok(())
 }
 
-fn try_connect_ipc() -> Option<(TcpStream, IpcInfo)> {
+struct IpcConnection {
+    stream: TcpStream,
+    token: String,
+}
+
+fn try_connect_ipc() -> Option<IpcConnection> {
     let path = ipc_info_path();
     let raw = std::fs::read(&path).ok()?;
     let info: IpcInfo = serde_json::from_slice(&raw).ok()?;
     let stream = TcpStream::connect(("127.0.0.1", info.port)).ok()?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    Some((stream, info))
+    Some(IpcConnection {
+        stream,
+        token: info.token,
+    })
 }
 
 fn should_launch_in_background(payload: &Value) -> bool {
@@ -93,7 +102,7 @@ fn launch_dart_app(background: bool) -> Result<()> {
     Ok(())
 }
 
-fn send_ipc_envelope(mut stream: TcpStream, token: &str, payload: &Value) -> Result<Value> {
+fn send_ipc_envelope_on(stream: &mut TcpStream, token: &str, payload: &Value) -> Result<Value> {
     let env = IpcEnvelope { token, payload };
     let mut line = serde_json::to_vec(&env)?;
     line.push(b'\n');
@@ -101,32 +110,50 @@ fn send_ipc_envelope(mut stream: TcpStream, token: &str, payload: &Value) -> Res
     stream.flush()?;
 
     let mut resp_line = String::new();
-    let mut reader = std::io::BufReader::new(stream);
+    let mut reader = std::io::BufReader::new(&*stream);
     use std::io::BufRead;
-    reader.read_line(&mut resp_line)?;
+    let n = reader.read_line(&mut resp_line)?;
+    if n == 0 {
+        bail!("IPC server closed connection");
+    }
     let resp: Value = serde_json::from_str(resp_line.trim())?;
     Ok(resp)
 }
 
-fn forward_to_app(payload: &Value) -> Result<Value> {
-    let (stream, info) = match try_connect_ipc() {
-        Some(pair) => pair,
-        None => {
-            launch_dart_app(should_launch_in_background(payload))?;
-            let deadline = Instant::now() + Duration::from_secs(6);
-            loop {
-                if let Some(pair) = try_connect_ipc() {
-                    break pair;
-                }
-                if Instant::now() >= deadline {
-                    bail!("Timed out waiting for Dart IPC server");
-                }
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        }
-    };
+#[cfg(test)]
+fn send_ipc_envelope(mut stream: TcpStream, token: &str, payload: &Value) -> Result<Value> {
+    send_ipc_envelope_on(&mut stream, token, payload)
+}
 
-    send_ipc_envelope(stream, &info.token, payload)
+fn connect_or_launch_app(payload: &Value) -> Result<IpcConnection> {
+    if let Some(conn) = try_connect_ipc() {
+        return Ok(conn);
+    }
+    launch_dart_app(should_launch_in_background(payload))?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Some(conn) = try_connect_ipc() {
+            return Ok(conn);
+        }
+        if Instant::now() >= deadline {
+            bail!("Timed out waiting for Dart IPC server");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn forward_to_app(conn_slot: &mut Option<IpcConnection>, payload: &Value) -> Result<Value> {
+    if let Some(conn) = conn_slot.as_mut() {
+        if let Ok(resp) = send_ipc_envelope_on(&mut conn.stream, &conn.token, payload) {
+            return Ok(resp);
+        }
+        *conn_slot = None;
+    }
+
+    let mut conn = connect_or_launch_app(payload)?;
+    let resp = send_ipc_envelope_on(&mut conn.stream, &conn.token, payload)?;
+    *conn_slot = Some(conn);
+    Ok(resp)
 }
 
 fn main() {
@@ -134,9 +161,10 @@ fn main() {
     let stdout = std::io::stdout();
     let mut in_lock = stdin.lock();
     let mut out_lock = stdout.lock();
+    let mut ipc_conn: Option<IpcConnection> = None;
 
     while let Ok(Some(msg)) = read_native_message(&mut in_lock) {
-        let reply = match forward_to_app(&msg) {
+        let reply = match forward_to_app(&mut ipc_conn, &msg) {
             Ok(v) => v,
             Err(err) => serde_json::json!({
                 "ok": false,
@@ -251,5 +279,46 @@ mod tests {
         assert!(!should_launch_in_background(&serde_json::json!({
             "type": "focus"
         })));
+    }
+
+    #[test]
+    fn reuses_persistent_ipc_connection_across_multiple_messages() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut count = 0usize;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line.trim().is_empty() {
+                    line.clear();
+                    continue;
+                }
+                count += 1;
+                let resp = format!("{{\"ok\":true,\"seq\":{count}}}\n");
+                writer.write_all(resp.as_bytes()).unwrap();
+                writer.flush().unwrap();
+                line.clear();
+            }
+            count
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        let _ = stream.set_nodelay(true);
+        let mut slot = Some(IpcConnection {
+            stream,
+            token: "tok".to_string(),
+        });
+
+        let r1 = forward_to_app(&mut slot, &serde_json::json!({ "type": "ping" })).unwrap();
+        let r2 = forward_to_app(&mut slot, &serde_json::json!({ "type": "ping" })).unwrap();
+        assert_eq!(r1["seq"], 1);
+        assert_eq!(r2["seq"], 2);
+        drop(slot);
+
+        assert_eq!(server.join().unwrap(), 2);
     }
 }

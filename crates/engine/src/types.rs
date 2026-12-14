@@ -242,6 +242,14 @@ pub struct DownloadRequest {
     pub seeding_policy: Option<SeedingPolicy>,
     #[serde(default)]
     pub upload_speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    pub known_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub known_accept_ranges: Option<bool>,
+    #[serde(default)]
+    pub known_etag: Option<String>,
+    #[serde(default)]
+    pub known_last_modified: Option<String>,
 }
 
 fn default_max_connections() -> u8 {
@@ -268,6 +276,10 @@ impl DownloadRequest {
             selected_files: None,
             seeding_policy: None,
             upload_speed_limit_bps: None,
+            known_total_bytes: None,
+            known_accept_ranges: None,
+            known_etag: None,
+            known_last_modified: None,
         }
     }
 }

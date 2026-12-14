@@ -908,3 +908,130 @@ async fn explicit_probe_cache_skips_duplicate_probe_before_download() {
     let out = std::fs::read(&done.save_path).unwrap();
     assert_eq!(hex::encode(Sha256::digest(&out)), expected_sha);
 }
+
+#[tokio::test]
+async fn captured_hint_skips_probe_and_launches_parallel_workers() {
+    let total = 4 * 1024 * 1024;
+    let data = Arc::new(deterministic_bytes(total));
+    let expected_sha = hex::encode(Sha256::digest(&*data));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let probe_prefix_reqs = Arc::new(AtomicUsize::new(0));
+    let non_zero_start_reqs = Arc::new(AtomicUsize::new(0));
+
+    let data_srv = Arc::clone(&data);
+    let probe_srv = Arc::clone(&probe_prefix_reqs);
+    let nonzero_srv = Arc::clone(&non_zero_start_reqs);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let d = Arc::clone(&data_srv);
+            let p = Arc::clone(&probe_srv);
+            let nz = Arc::clone(&nonzero_srv);
+            tokio::spawn(async move {
+                while let Some(req) = read_http_request(&mut stream).await {
+                    if let Some((s, e)) = parse_range_header(&req, d.len()) {
+                        if s == 0 && (e == 0 || e == 2 * 1024 * 1024 - 1) {
+                            p.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if s > 0 {
+                            nz.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let body_len = e - s + 1;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {body_len}\r\nContent-Range: bytes {s}-{e}/{}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n",
+                            d.len()
+                        );
+                        if stream.write_all(hdr.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if stream.write_all(&d[s..=e]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = DownloadManager::new_with_data_dir(
+        tokio::runtime::Handle::current(),
+        tmp.path().join("state"),
+    );
+
+    let mut req = DownloadRequest::new(format!("http://{addr}/captured_fast.bin"), tmp.path().to_path_buf());
+    req.max_connections = 4;
+    req.known_total_bytes = Some(total as u64);
+    req.known_accept_ranges = Some(true);
+    let id = mgr.add_download(req);
+
+    // Snapshot immediately knows total_bytes before any network bytes arrive
+    let initial = mgr.get_snapshot(id).unwrap();
+    assert_eq!(initial.total_bytes, Some(total as u64));
+
+    let done = wait_for_status(&mgr, id, Duration::from_secs(10), |s| {
+        matches!(s, DownloadStatus::Completed | DownloadStatus::Failed(_))
+    })
+    .await;
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert_eq!(
+        probe_prefix_reqs.load(Ordering::SeqCst),
+        0,
+        "captured hint should skip the sequential 0-0 / 0-2MiB probe request"
+    );
+    assert!(
+        non_zero_start_reqs.load(Ordering::SeqCst) >= 1,
+        "parallel range workers should fetch non-zero offsets"
+    );
+    let out = std::fs::read(&done.save_path).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&out)), expected_sha);
+}
+
+#[tokio::test]
+async fn captured_hint_falls_back_to_probe_when_server_ignores_ranges() {
+    let total = 3 * 1024 * 1024;
+    let data = Arc::new(deterministic_bytes(total));
+    let expected_sha = hex::encode(Sha256::digest(&*data));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let data_srv = Arc::clone(&data);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let d = Arc::clone(&data_srv);
+            tokio::spawn(async move {
+                // Always respond with 200 OK (ignoring Range headers, even though hint claimed Accept-Ranges)
+                if read_http_request(&mut stream).await.is_some() {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        d.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&d).await;
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = DownloadManager::new_with_data_dir(
+        tokio::runtime::Handle::current(),
+        tmp.path().join("state"),
+    );
+
+    let mut req = DownloadRequest::new(format!("http://{addr}/fallback_200.bin"), tmp.path().to_path_buf());
+    req.max_connections = 4;
+    req.known_total_bytes = Some(total as u64);
+    req.known_accept_ranges = Some(true);
+    let id = mgr.add_download(req);
+
+    let done = wait_for_status(&mgr, id, Duration::from_secs(15), |s| {
+        matches!(s, DownloadStatus::Completed | DownloadStatus::Failed(_))
+    })
+    .await;
+    assert_eq!(done.status, DownloadStatus::Completed);
+    let out = std::fs::read(&done.save_path).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&out)), expected_sha);
+}

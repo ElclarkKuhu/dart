@@ -1,7 +1,7 @@
 use crate::checksum::verify_checksum as run_checksum;
 use crate::http::{
-    HttpClientConfig, infer_filename_from_url, prewarm_http_clients, probe_url as http_probe,
-    set_http_config,
+    CapturedHttpHint, HttpClientConfig, SMALL_FILE_FAST_PATH_BYTES, infer_filename_from_url,
+    prewarm_http_clients, probe_url as http_probe, set_http_config,
 };
 use crate::limiter::TokenBucket;
 use crate::scheduler::{ActiveControl, run_http_download};
@@ -31,6 +31,7 @@ use uuid::Uuid;
 struct DownloadEntry {
     snapshot: Arc<RwLock<DownloadSnapshot>>,
     control: Option<Arc<ActiveControl>>,
+    captured_hint: Option<CapturedHttpHint>,
 }
 
 pub struct DownloadManager {
@@ -65,6 +66,7 @@ impl DownloadManager {
                 DownloadEntry {
                     snapshot: Arc::new(RwLock::new(snap)),
                     control: None,
+                    captured_hint: None,
                 },
             );
         }
@@ -377,8 +379,23 @@ impl DownloadManager {
                     (None, None, Some(info))
                 }
             } else {
-                (None, None, None)
+                (req.known_total_bytes.filter(|&n| n > 0), None, None)
             };
+
+        let captured_hint = if kind == DownloadKind::Http
+            && req.known_accept_ranges == Some(true)
+            && req
+                .known_total_bytes
+                .is_some_and(|n| n > SMALL_FILE_FAST_PATH_BYTES)
+        {
+            Some(CapturedHttpHint {
+                total_bytes: req.known_total_bytes.unwrap(),
+                etag: req.known_etag.clone(),
+                last_modified: req.known_last_modified.clone(),
+            })
+        } else {
+            None
+        };
 
         let save_path = req.save_dir.join(&filename);
         let snap = DownloadSnapshot {
@@ -401,7 +418,10 @@ impl DownloadManager {
             avg_speed_bps: 0,
             disk_io_bps: 0,
             eta_secs: None,
-            resumable: kind == DownloadKind::Torrent,
+            resumable: kind == DownloadKind::Torrent
+                || (kind == DownloadKind::Http
+                    && req.known_accept_ranges == Some(true)
+                    && initial_total_bytes.is_some()),
             active_connections: 0,
             target_connections: 0,
             max_connections: req.max_connections.max(1),
@@ -411,8 +431,8 @@ impl DownloadManager {
             speed_history: vec![0; 120],
             checksum_result: None,
             expected_checksum: req.expected_checksum,
-            etag: None,
-            last_modified: None,
+            etag: req.known_etag,
+            last_modified: req.known_last_modified,
             headers: req.headers,
             selected_variant: req.selected_variant,
             segments_total: initial_segments_total,
@@ -434,6 +454,7 @@ impl DownloadManager {
                 DownloadEntry {
                     snapshot: Arc::new(RwLock::new(snap)),
                     control: None,
+                    captured_hint,
                 },
             );
             self.order.write().insert(0, id);
@@ -751,7 +772,19 @@ impl DownloadManager {
     }
 
     fn launch_task(self: &Arc<Self>, id: DownloadId) {
-        let (snap_arc, ctrl, kind, url, headers, save_dir, filename_opt, max_conns, variant, expected_checksum) = {
+        let (
+            snap_arc,
+            ctrl,
+            kind,
+            url,
+            headers,
+            save_dir,
+            filename_opt,
+            max_conns,
+            variant,
+            expected_checksum,
+            captured_hint,
+        ) = {
             let mut entries = self.entries.write();
             let Some(entry) = entries.get_mut(&id) else {
                 return;
@@ -775,6 +808,7 @@ impl DownloadManager {
             let expected_checksum = snap_read.expected_checksum.clone();
             drop(snap_read);
 
+            let captured_hint = entry.captured_hint.take();
             entry.control = Some(Arc::clone(&ctrl));
             entry.snapshot.write().status = DownloadStatus::Probing;
             (
@@ -788,6 +822,7 @@ impl DownloadManager {
                 max_conns,
                 variant,
                 expected_checksum,
+                captured_hint,
             )
         };
 
@@ -804,6 +839,7 @@ impl DownloadManager {
                         save_dir,
                         filename_opt,
                         max_conns,
+                        captured_hint,
                         global_limiter,
                         ctrl,
                         Arc::clone(&snap_arc),

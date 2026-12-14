@@ -451,6 +451,13 @@ impl MainWindow {
                 IpcCommand::FocusWindow => {
                     self.raise_main_window(cx);
                 }
+                IpcCommand::DownloadAdded(id) => {
+                    self.selected_id = Some(id);
+                    self.snapshots = self.manager.list_snapshots();
+                    if self.manager.settings().auto_open_progress_dialog {
+                        open_progress_dialog(id, Arc::clone(&self.manager), cx);
+                    }
+                }
                 IpcCommand::AddDownload {
                     url,
                     filename,

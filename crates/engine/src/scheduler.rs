@@ -1,6 +1,6 @@
 use crate::http::{
-    build_header_map, build_worker_client, build_worker_client_pinned, get_http_config,
-    probe_url_for_download,
+    CapturedHttpHint, build_header_map, build_worker_client, build_worker_client_pinned,
+    get_http_config, probe_url_for_download, synthesize_captured_probe,
 };
 use crate::limiter::{TokenBucket, acquire_both, adaptive_slice_bytes};
 use crate::ranges::RangeSet;
@@ -432,17 +432,46 @@ impl Drop for RttTask {
     }
 }
 
-pub async fn run_http_download(
-    _id: DownloadId,
+pub(crate) async fn run_http_download(
+    id: DownloadId,
     url: String,
     headers: HashMap<String, String>,
     save_dir: PathBuf,
     filename_override: Option<String>,
     max_connections: u8,
+    captured_hint: Option<CapturedHttpHint>,
     global_limiter: Arc<TokenBucket>,
     control: Arc<ActiveControl>,
     snapshot: Arc<RwLock<DownloadSnapshot>>,
 ) -> Result<PathBuf> {
+    if let Some(hint) = captured_hint.filter(|h| h.total_bytes > crate::http::SMALL_FILE_FAST_PATH_BYTES) {
+        let synthesized =
+            synthesize_captured_probe(&url, &headers, filename_override.as_deref(), &hint);
+        match run_http_download_with_probe(
+            id,
+            url.clone(),
+            headers.clone(),
+            save_dir.clone(),
+            filename_override.clone(),
+            max_connections,
+            synthesized,
+            Arc::clone(&global_limiter),
+            Arc::clone(&control),
+            Arc::clone(&snapshot),
+        )
+        .await
+        {
+            Ok(path) => return Ok(path),
+            Err(err) if !control.is_stopping() && snapshot.read().downloaded_bytes == 0 => {
+                debug!(
+                    "Captured fast-start failed before committing bytes ({}); falling back to full probe",
+                    err
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
     {
         let mut snap = snapshot.write();
         snap.status = DownloadStatus::Probing;
@@ -450,6 +479,33 @@ pub async fn run_http_download(
     }
 
     let probed = probe_url_for_download(&url, &headers).await?;
+    run_http_download_with_probe(
+        id,
+        url,
+        headers,
+        save_dir,
+        filename_override,
+        max_connections,
+        probed,
+        global_limiter,
+        control,
+        snapshot,
+    )
+    .await
+}
+
+async fn run_http_download_with_probe(
+    _id: DownloadId,
+    url: String,
+    headers: HashMap<String, String>,
+    save_dir: PathBuf,
+    filename_override: Option<String>,
+    max_connections: u8,
+    probed: crate::http::DownloadProbe,
+    global_limiter: Arc<TokenBucket>,
+    control: Arc<ActiveControl>,
+    snapshot: Arc<RwLock<DownloadSnapshot>>,
+) -> Result<PathBuf> {
     let probe: ProbeResult = probed.result;
     let warm_client = probed.warm_client;
     let initial_response = probed.initial_response;
