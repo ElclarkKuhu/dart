@@ -5,6 +5,81 @@ use gpui_kit::{
     linear_color_stop, linear_gradient, point, px,
 };
 
+/// Crisp two-tone vector Dart brand mark matching `dart.ico`, the tray icon, and the browser extension.
+pub fn dart_brand_mark(size_px: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _cx| {
+            let w = bounds.size.width.as_f32();
+            let h = bounds.size.height.as_f32();
+            if w <= 1.0 || h <= 1.0 {
+                return;
+            }
+            let r = px((w.min(h) * 0.24).clamp(3.0, 12.0));
+            window.paint_quad(
+                fill(
+                    bounds,
+                    linear_gradient(
+                        135.0,
+                        linear_color_stop(hex(0x1A2438), 0.0),
+                        linear_color_stop(hex(0x0C101A), 1.0),
+                    ),
+                )
+                .corner_radii(r)
+                .border_widths(px(1.0))
+                .border_color(hex(0x58B4FF).opacity(0.24)),
+            );
+
+            let cx = bounds.left().as_f32() + w * 0.5;
+            let cy = bounds.top().as_f32() + h * 0.5;
+            let half = w.min(h) * 0.5;
+            let pt = |u: f32, v: f32| point(px(cx + u * half), px(cy + v * half));
+
+            let tip = pt(0.58, 0.0);
+            let top_wing = pt(-0.44, -0.48);
+            let notch = pt(-0.17, 0.0);
+            let bot_wing = pt(-0.44, 0.48);
+
+            // Lower facet (electric cobalt)
+            let mut lower = PathBuilder::fill();
+            lower.move_to(tip);
+            lower.line_to(notch);
+            lower.line_to(bot_wing);
+            lower.close();
+            if let Ok(path) = lower.build() {
+                window.paint_path(
+                    path,
+                    linear_gradient(
+                        90.0,
+                        linear_color_stop(hex(0x155BC4), 0.0),
+                        linear_color_stop(hex(0x3898F8), 1.0),
+                    ),
+                );
+            }
+
+            // Upper facet (luminous sky-cyan)
+            let mut upper = PathBuilder::fill();
+            upper.move_to(tip);
+            upper.line_to(top_wing);
+            upper.line_to(notch);
+            upper.close();
+            if let Ok(path) = upper.build() {
+                window.paint_path(
+                    path,
+                    linear_gradient(
+                        90.0,
+                        linear_color_stop(hex(0x48B0FF), 0.0),
+                        linear_color_stop(hex(0xC4EEFF), 1.0),
+                    ),
+                );
+            }
+        },
+    )
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink_0()
+}
+
 pub fn segment_map_bar(snap: &DownloadSnapshot, height: Pixels, dark: bool) -> impl IntoElement {
     let total = snap.total_bytes;
     let ranges = snap.completed_ranges.clone();

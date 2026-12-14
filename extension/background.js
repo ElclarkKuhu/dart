@@ -238,7 +238,7 @@ function recordTabStream(tabId, item) {
   if (list.length > 25) list.pop();
   tabStreams.set(tabId, list);
 
-  chrome.action.setBadgeBackgroundColor({ tabId, color: "#0ea5e9" });
+  chrome.action.setBadgeBackgroundColor({ tabId, color: "#2B8CF6" });
   chrome.action.setBadgeText({ tabId, text: String(list.length) });
 }
 

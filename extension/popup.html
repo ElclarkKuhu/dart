@@ -8,7 +8,25 @@
 <body>
   <header class="hdr">
     <div class="brand">
-      <span class="brand-mark">➤</span>
+      <svg class="brand-mark" width="28" height="28" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <defs>
+          <linearGradient id="dart-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#1A2438" />
+            <stop offset="100%" stop-color="#0C101A" />
+          </linearGradient>
+          <linearGradient id="dart-top" x1="17" y1="24" x2="51" y2="32" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#48B0FF" />
+            <stop offset="100%" stop-color="#C4EEFF" />
+          </linearGradient>
+          <linearGradient id="dart-bot" x1="17" y1="40" x2="51" y2="32" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#155BC4" />
+            <stop offset="100%" stop-color="#3898F8" />
+          </linearGradient>
+        </defs>
+        <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#dart-bg)" stroke="#58B4FF" stroke-opacity="0.26" stroke-width="1.5" />
+        <polygon points="51,32 26,32 17,48" fill="url(#dart-bot)" />
+        <polygon points="51,32 17,16 26,32" fill="url(#dart-top)" />
+      </svg>
       <div>
         <div class="title">Dart</div>
         <div class="sub">Download Manager</div>
