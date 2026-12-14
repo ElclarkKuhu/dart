@@ -8,9 +8,10 @@ use reqwest::header::{
     CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue, LAST_MODIFIED, RANGE, USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -59,17 +60,119 @@ impl From<&EngineSettings> for HttpClientConfig {
 }
 
 static GLOBAL_HTTP_CONFIG: OnceLock<RwLock<HttpClientConfig>> = OnceLock::new();
+static HTTP_CONFIG_GEN: AtomicU64 = AtomicU64::new(1);
+static SHARED_H1_CLIENT: OnceLock<RwLock<Option<(u64, Client)>>> = OnceLock::new();
+static HOST_PREFER_BROWSER_UA: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+static PROBE_CACHE: OnceLock<RwLock<HashMap<String, (Instant, ProbeResult)>>> = OnceLock::new();
+
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_CACHED_PROBES: usize = 32;
+const MAX_UA_HOST_ENTRIES: usize = 256;
 
 fn http_config_lock() -> &'static RwLock<HttpClientConfig> {
     GLOBAL_HTTP_CONFIG.get_or_init(|| RwLock::new(HttpClientConfig::default()))
 }
 
+fn shared_h1_lock() -> &'static RwLock<Option<(u64, Client)>> {
+    SHARED_H1_CLIENT.get_or_init(|| RwLock::new(None))
+}
+
+fn host_ua_lock() -> &'static RwLock<HashSet<String>> {
+    HOST_PREFER_BROWSER_UA.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn probe_cache_lock() -> &'static RwLock<HashMap<String, (Instant, ProbeResult)>> {
+    PROBE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 pub fn set_http_config(cfg: HttpClientConfig) {
     *http_config_lock().write() = cfg;
+    HTTP_CONFIG_GEN.fetch_add(1, Ordering::AcqRel);
+    *shared_h1_lock().write() = None;
 }
 
 pub fn get_http_config() -> HttpClientConfig {
     http_config_lock().read().clone()
+}
+
+/// Returns a cached, pooled HTTP/1.1 client so probes and unpinned HTTP/1.1 workers
+/// avoid rebuilding TLS root stores and reading Windows proxy settings on every connection.
+/// HTTP/1.1 never multiplexes requests onto one TCP socket, so concurrent workers sharing
+/// this client still open independent TCP connections and reuse idle keep-alive sockets.
+pub fn shared_http1_client() -> Result<Client> {
+    let config_gen = HTTP_CONFIG_GEN.load(Ordering::Acquire);
+    {
+        let guard = shared_h1_lock().read();
+        if let Some((cached_gen, client)) = guard.as_ref() {
+            if *cached_gen == config_gen {
+                return Ok(client.clone());
+            }
+        }
+    }
+    let built = build_client_internal(true, None, 32)?;
+    *shared_h1_lock().write() = Some((config_gen, built.clone()));
+    Ok(built)
+}
+
+/// Pre-initializes the shared HTTP/1.1 client (TLS roots + system proxy config) so
+/// the first download starts with zero client-builder overhead.
+pub fn prewarm_http_clients() {
+    let _ = shared_http1_client();
+}
+
+fn host_key(url_str: &str) -> Option<String> {
+    Url::parse(url_str)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+fn probe_cache_key(url: &str, custom_headers: &HashMap<String, String>) -> String {
+    if custom_headers.is_empty() {
+        return url.to_string();
+    }
+    let mut pairs: Vec<(&str, &str)> = custom_headers
+        .iter()
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    pairs.sort_unstable();
+    let mut key = String::with_capacity(url.len() + 64);
+    key.push_str(url);
+    for (k, v) in pairs {
+        key.push('\n');
+        key.push_str(k);
+        key.push(':');
+        key.push_str(v);
+    }
+    key
+}
+
+fn cache_probe_result(url: &str, custom_headers: &HashMap<String, String>, result: &ProbeResult) {
+    let key = probe_cache_key(url, custom_headers);
+    let now = Instant::now();
+    let mut map = probe_cache_lock().write();
+    map.retain(|_, (ts, _)| now.duration_since(*ts) < PROBE_CACHE_TTL);
+    if map.len() >= MAX_CACHED_PROBES {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (ts, _))| *ts)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, (now, result.clone()));
+}
+
+fn take_cached_probe(url: &str, custom_headers: &HashMap<String, String>) -> Option<ProbeResult> {
+    let key = probe_cache_key(url, custom_headers);
+    let now = Instant::now();
+    let mut map = probe_cache_lock().write();
+    let (ts, res) = map.remove(&key)?;
+    if now.duration_since(ts) < PROBE_CACHE_TTL {
+        Some(res)
+    } else {
+        None
+    }
 }
 
 /// Resolves all IPv6 and IPv4 socket addresses for a URL and interleaves them
@@ -171,6 +274,9 @@ pub fn build_worker_client_pinned(
     force_http1: bool,
     pin: Option<(&str, SocketAddr)>,
 ) -> Result<Client> {
+    if force_http1 && pin.is_none() {
+        return shared_http1_client();
+    }
     build_client_internal(force_http1, pin, 1)
 }
 
@@ -341,14 +447,31 @@ fn parse_content_range_total(val: &str) -> Option<u64> {
     }
 }
 
+fn parse_content_range_span(val: &str) -> Option<(u64, u64)> {
+    // e.g. "bytes 0-2097151/536870912" -> Some((0, 2097152)) (exclusive end)
+    let trimmed = val.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))?;
+    let (range_part, _) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end_incl = end_s.trim().parse::<u64>().ok()?;
+    (end_incl >= start).then_some((start, end_incl + 1))
+}
+
 pub(crate) struct DownloadProbe {
     pub result: ProbeResult,
     /// Warm HTTP client from the probe (only present when the 1-byte 206 probe body drained cleanly).
     pub warm_client: Option<(Client, Option<SocketAddr>)>,
-    /// Live 200 OK response stream when the server does not support Range requests, avoiding a duplicate GET.
+    /// Live 200 OK or 206 Partial Content response stream starting at byte 0, avoiding a duplicate GET.
     pub initial_response: Option<reqwest::Response>,
+    /// Exclusive end offset of `initial_response` when it covers a prefix `[0, end)` of a larger file.
+    pub initial_range_end: Option<u64>,
     /// Background TCP RTT measurement handle so downloads start without waiting an extra RTT.
     pub rtt_task: Option<tokio::task::JoinHandle<Option<u64>>>,
+    /// Background dual-stack DNS lookup so Worker #1 starts immediately without waiting for DNS.
+    pub dns_task: Option<tokio::task::JoinHandle<Vec<SocketAddr>>>,
 }
 
 /// Files at or below this size use the single-request fast path (no second GET,
@@ -359,6 +482,11 @@ pub async fn probe_url(url: &str, custom_headers: &HashMap<String, String>) -> R
     let mut probed = probe_url_with_mode(url, custom_headers, false).await?;
     drop(probed.initial_response);
     drop(probed.warm_client);
+    if let Some(task) = probed.dns_task.take() {
+        if let Ok(addrs) = task.await {
+            probed.result.resolved_addrs = addrs;
+        }
+    }
     if let Some(task) = probed.rtt_task.take() {
         if let Ok(Some(rtt)) = task.await {
             if let Some(info) = probed.result.server_info.as_mut() {
@@ -366,6 +494,7 @@ pub async fn probe_url(url: &str, custom_headers: &HashMap<String, String>) -> R
             }
         }
     }
+    cache_probe_result(url, custom_headers, &probed.result);
     Ok(probed.result)
 }
 
@@ -373,6 +502,16 @@ pub(crate) async fn probe_url_for_download(
     url: &str,
     custom_headers: &HashMap<String, String>,
 ) -> Result<DownloadProbe> {
+    if let Some(cached) = take_cached_probe(url, custom_headers) {
+        return Ok(DownloadProbe {
+            result: cached,
+            warm_client: None,
+            initial_response: None,
+            initial_range_end: None,
+            rtt_task: None,
+            dns_task: None,
+        });
+    }
     probe_url_with_mode(url, custom_headers, true).await
 }
 
@@ -409,15 +548,40 @@ async fn probe_url_with_mode(
         UserAgentMode::Chrome => {
             probe_with_ua(url, custom_headers, BROWSER_UA, allow_small_fast_path).await
         }
-        UserAgentMode::Auto => match probe_with_ua(url, custom_headers, DEFAULT_UA, allow_small_fast_path).await {
-            Ok(res) => Ok(res),
-            Err(primary_err) => {
-                match probe_with_ua(url, custom_headers, BROWSER_UA, allow_small_fast_path).await {
-                    Ok(res) => Ok(res),
-                    Err(_) => Err(primary_err),
+        UserAgentMode::Auto => {
+            let host = host_key(url);
+            let prefer_browser = host
+                .as_ref()
+                .is_some_and(|h| host_ua_lock().read().contains(h));
+            let (first_ua, second_ua) = if prefer_browser {
+                (BROWSER_UA, DEFAULT_UA)
+            } else {
+                (DEFAULT_UA, BROWSER_UA)
+            };
+            match probe_with_ua(url, custom_headers, first_ua, allow_small_fast_path).await {
+                Ok(res) => Ok(res),
+                Err(primary_err) => {
+                    match probe_with_ua(url, custom_headers, second_ua, allow_small_fast_path).await
+                    {
+                        Ok(res) => {
+                            if let Some(h) = host {
+                                let mut set = host_ua_lock().write();
+                                if second_ua == BROWSER_UA {
+                                    if set.len() >= MAX_UA_HOST_ENTRIES {
+                                        set.clear();
+                                    }
+                                    set.insert(h);
+                                } else {
+                                    set.remove(&h);
+                                }
+                            }
+                            Ok(res)
+                        }
+                        Err(_) => Err(primary_err),
+                    }
                 }
             }
-        },
+        }
     }
 }
 
@@ -501,7 +665,11 @@ async fn try_probe_request(
     force_http1: bool,
     allow_small_fast_path: bool,
 ) -> Result<(Client, reqwest::Response, u64)> {
-    let client = build_worker_client(force_http1)?;
+    let client = if force_http1 {
+        shared_http1_client()?
+    } else {
+        build_worker_client(false)?
+    };
     let range_hdr = if allow_small_fast_path {
         format!("bytes=0-{}", SMALL_FILE_FAST_PATH_BYTES - 1)
     } else {
@@ -545,6 +713,12 @@ async fn finalize_probe_metadata(
 
     let mut warm_client = None;
     let mut initial_response = None;
+    let mut initial_range_end = None;
+
+    let range_span = resp_headers
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range_span);
 
     let is_small_complete_206 = status == StatusCode::PARTIAL_CONTENT
         && meta
@@ -555,10 +729,22 @@ async fn finalize_probe_metadata(
         && meta
             .total_size
             .is_some_and(|tot| tot > 0 && tot <= SMALL_FILE_FAST_PATH_BYTES);
+    let is_large_prefix_206 = status == StatusCode::PARTIAL_CONTENT
+        && matches!(range_span, Some((0, end)) if end > 1)
+        && meta
+            .total_size
+            .zip(range_span)
+            .is_some_and(|(tot, (_, end))| tot > end);
 
     if is_small_complete_206 || is_small_complete_200 {
         // The entire small file is already arriving on this response — keep it for zero-extra-RTT download.
         initial_response = Some(resp);
+    } else if is_large_prefix_206 {
+        // Keep the open 2 MiB prefix 206 stream so Worker #1 writes bytes 0..end immediately
+        // without aborting the TCP+TLS socket or wasting a second GET.
+        initial_range_end = range_span.map(|(_, end)| end);
+        initial_response = Some(resp);
+        warm_client = Some((client, remote_addr));
     } else if status == StatusCode::PARTIAL_CONTENT && content_len == Some(1) {
         // Drain the 1-byte 206 probe payload so the keep-alive TCP+TLS socket stays warm for Worker #1.
         if matches!(
@@ -574,26 +760,29 @@ async fn finalize_probe_metadata(
         drop(resp);
     }
 
-    let skip_extra_dns = initial_response.is_some()
+    let is_single_stream_fast = (is_small_complete_206 || is_small_complete_200)
+        || (status == StatusCode::OK && (!supports_range || meta.total_size.is_none()))
         || meta
             .total_size
             .is_some_and(|tot| tot <= SMALL_FILE_FAST_PATH_BYTES);
-    let addrs = if skip_extra_dns {
-        Vec::new()
-    } else if enable_dual_stack && !is_proxied {
-        resolve_interleaved_addrs(&meta.final_url).await
-    } else if !is_proxied && remote_addr.is_none() {
-        resolve_interleaved_addrs(&meta.final_url).await
+
+    // Run dual-stack DNS asynchronously so Worker #1 starts immediately on the live probe stream.
+    let need_async_dns = !is_single_stream_fast
+        && !is_proxied
+        && (enable_dual_stack || remote_addr.is_none());
+    let dns_task = if need_async_dns {
+        let final_url = meta.final_url.clone();
+        Some(tokio::spawn(async move {
+            resolve_interleaved_addrs(&final_url).await
+        }))
     } else {
-        Vec::new()
+        None
     };
-    let fallback_addr = addrs.first().copied();
-    meta.resolved_addrs = addrs;
 
     let (server_info, rtt_target) = build_initial_server_info(
         &resp_headers,
         remote_addr,
-        fallback_addr,
+        None,
         http_ttfb_ms,
         is_proxied,
     );
@@ -607,7 +796,9 @@ async fn finalize_probe_metadata(
         result: meta,
         warm_client,
         initial_response,
+        initial_range_end,
         rtt_task,
+        dns_task,
     }
 }
 

@@ -151,8 +151,9 @@ struct Coordinator {
     url: String,
     final_url: String,
     host: Option<String>,
-    resolved_addrs: Vec<SocketAddr>,
+    resolved_addrs: RwLock<Vec<SocketAddr>>,
     warm_client: Mutex<Option<(Client, Option<SocketAddr>)>>,
+    initial_stream: Mutex<Option<(u64, reqwest::Response)>>,
     filename: String,
     headers: HashMap<String, String>,
     force_http1: bool,
@@ -452,6 +453,8 @@ pub async fn run_http_download(
     let probe: ProbeResult = probed.result;
     let warm_client = probed.warm_client;
     let initial_response = probed.initial_response;
+    let initial_range_end = probed.initial_range_end;
+    let dns_task = probed.dns_task;
     let rtt_updater = RttTask(probed.rtt_task.map(|task| {
         let snap_ref = Arc::clone(&snapshot);
         tokio::spawn(async move {
@@ -544,6 +547,9 @@ pub async fn run_http_download(
                 && initial_response.is_some()
             {
                 drop(warm_client);
+                if let Some(dt) = dns_task {
+                    dt.abort();
+                }
                 return run_single_stream(
                     probe,
                     initial_response,
@@ -557,11 +563,21 @@ pub async fn run_http_download(
                 )
                 .await;
             }
-            drop(initial_response);
+            let multi_initial_stream = if !resuming {
+                match (initial_range_end, initial_response) {
+                    (Some(end), Some(resp)) if end > 0 && end < total_size => Some((end, resp)),
+                    _ => None,
+                }
+            } else {
+                drop(initial_response);
+                None
+            };
             return run_multi_socket(
                 url,
                 probe,
                 warm_client,
+                multi_initial_stream,
+                dns_task,
                 rtt_updater,
                 filename,
                 effective_headers,
@@ -579,6 +595,9 @@ pub async fn run_http_download(
     }
 
     drop(warm_client);
+    if let Some(dt) = dns_task {
+        dt.abort();
+    }
     run_single_stream(
         probe,
         initial_response,
@@ -598,6 +617,8 @@ async fn run_multi_socket(
     original_url: String,
     probe: ProbeResult,
     warm_client: Option<(Client, Option<SocketAddr>)>,
+    initial_stream: Option<(u64, reqwest::Response)>,
+    dns_task: Option<tokio::task::JoinHandle<Vec<SocketAddr>>>,
     rtt_updater: RttTask,
     filename: String,
     headers: HashMap<String, String>,
@@ -611,7 +632,13 @@ async fn run_multi_socket(
     snapshot: Arc<RwLock<DownloadSnapshot>>,
 ) -> Result<PathBuf> {
     let cfg = get_http_config();
-    let writer = PositionalWriter::open_or_create(&save_dir, &filename, Some(total_size), resuming)?;
+    let dir_open = save_dir.clone();
+    let name_open = filename.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        PositionalWriter::open_or_create(&dir_open, &name_open, Some(total_size), resuming)
+    })
+    .await
+    .context("Storage open task panicked")??;
 
     if initial_ranges.is_complete(total_size) {
         let final_path =
@@ -634,7 +661,22 @@ async fn run_multi_socket(
         return Ok(final_path);
     }
 
-    let missing_gaps = initial_ranges.missing_gaps(total_size);
+    let mut missing_gaps = initial_ranges.missing_gaps(total_size);
+    if let Some((prefix_end, _)) = initial_stream.as_ref() {
+        // Reserve [0, prefix_end) for Worker #1's already-open 206 probe stream
+        let mut adjusted = Vec::with_capacity(missing_gaps.len());
+        for (s, e) in missing_gaps {
+            if e <= *prefix_end {
+                continue;
+            }
+            if s < *prefix_end {
+                adjusted.push((*prefix_end, e));
+            } else {
+                adjusted.push((s, e));
+            }
+        }
+        missing_gaps = adjusted;
+    }
     const MEDIUM_FILE_2CONN_MAX_BYTES: u64 = 8 * 1024 * 1024;
     const MEDIUM_FILE_4CONN_MAX_BYTES: u64 = 32 * 1024 * 1024;
     let initial_target = if total_size <= crate::http::SMALL_FILE_FAST_PATH_BYTES {
@@ -656,12 +698,13 @@ async fn run_multi_socket(
         url: original_url,
         final_url: probe.final_url.clone(),
         host,
-        resolved_addrs: if cfg.enable_dual_stack {
+        resolved_addrs: RwLock::new(if cfg.enable_dual_stack {
             probe.resolved_addrs.clone()
         } else {
             Vec::new()
-        },
+        }),
         warm_client: Mutex::new(warm_client),
+        initial_stream: Mutex::new(initial_stream),
         filename,
         headers,
         force_http1: probe.http1_supported,
@@ -683,6 +726,21 @@ async fn run_multi_socket(
         global_limiter,
         control: Arc::clone(&control),
     });
+
+    if let Some(dt) = dns_task {
+        if cfg.enable_dual_stack {
+            let coord_dns = Arc::clone(&coord);
+            tokio::spawn(async move {
+                if let Ok(addrs) = dt.await {
+                    if !addrs.is_empty() {
+                        *coord_dns.resolved_addrs.write() = addrs;
+                    }
+                }
+            });
+        } else {
+            dt.abort();
+        }
+    }
 
     let mut handles = Vec::new();
     for _ in 0..initial_target {
@@ -1130,13 +1188,13 @@ async fn await_flush(
 }
 
 async fn worker_loop(coord: Arc<Coordinator>, track: Arc<WorkerTrack>) {
-    let pin_addr = if coord.resolved_addrs.len() >= 2 {
-        coord
-            .resolved_addrs
-            .get((track.id as usize - 1) % coord.resolved_addrs.len())
-            .copied()
-    } else {
-        None
+    let pin_addr = {
+        let addrs = coord.resolved_addrs.read();
+        if addrs.len() >= 2 {
+            addrs.get((track.id as usize - 1) % addrs.len()).copied()
+        } else {
+            None
+        }
     };
     let pin = coord.host.as_deref().zip(pin_addr);
     let mut using_pin = pin.is_some();
@@ -1198,9 +1256,16 @@ async fn worker_loop(coord: Arc<Coordinator>, track: Arc<WorkerTrack>) {
             break;
         }
 
-        track.set_state(WorkerState::Stealing);
-        let Some((seg_start, seg_end, _stolen)) = coord.claim_next_range(&track) else {
-            break;
+        let mut preopened_resp: Option<reqwest::Response> = None;
+        let (seg_start, seg_end) = if let Some((prefix_end, resp)) = coord.initial_stream.lock().take() {
+            preopened_resp = Some(resp);
+            (0, prefix_end)
+        } else {
+            track.set_state(WorkerState::Stealing);
+            let Some((s, e, _stolen)) = coord.claim_next_range(&track) else {
+                break;
+            };
+            (s, e)
         };
 
         track.assign_range(seg_start, seg_end, coord.elapsed_ms());
@@ -1215,70 +1280,76 @@ async fn worker_loop(coord: Arc<Coordinator>, track: Arc<WorkerTrack>) {
             }
 
             track.abort_worker.store(false, Ordering::Release);
-            track.set_state(WorkerState::Connecting);
 
             let req_end = track.end.load(Ordering::Acquire);
             if cursor >= req_end {
                 break;
             }
 
-            let range_header = format!("bytes={}-{}", cursor, req_end - 1);
-            let resp_res = client
-                .get(&coord.final_url)
-                .headers(base_headers.clone())
-                .header(RANGE, range_header)
-                .send()
-                .await;
+            let resp = if let Some(existing) = preopened_resp.take() {
+                existing
+            } else {
+                track.set_state(WorkerState::Connecting);
+                let range_header = format!("bytes={}-{}", cursor, req_end - 1);
+                let resp_res = client
+                    .get(&coord.final_url)
+                    .headers(base_headers.clone())
+                    .header(RANGE, range_header)
+                    .send()
+                    .await;
 
-            let resp = match resp_res {
-                Ok(r) => r,
-                Err(err) => {
-                    retries += 1;
-                    if retries == 1 && using_pin {
-                        using_pin = false;
-                        if let Ok(fallback) = build_worker_client(coord.force_http1) {
-                            client = fallback;
-                            continue;
+                let r = match resp_res {
+                    Ok(r) => r,
+                    Err(err) => {
+                        retries += 1;
+                        if retries == 1 && using_pin {
+                            using_pin = false;
+                            if let Ok(fallback) = build_worker_client(coord.force_http1) {
+                                client = fallback;
+                                continue;
+                            }
                         }
+                        if retries > max_retries {
+                            coord.return_gap(cursor, track.end.load(Ordering::Acquire));
+                            *coord.fatal_error.lock() =
+                                Some(format!("Worker {} failed: {}", track.id, err));
+                            break 'outer;
+                        }
+                        track.set_state(WorkerState::Retrying);
+                        tokio::time::sleep(Duration::from_millis(250 * (1 << retries.min(4)))).await;
+                        continue;
                     }
-                    if retries > max_retries {
+                };
+
+                let status = r.status();
+                if status == StatusCode::TOO_MANY_REQUESTS
+                    || status == StatusCode::SERVICE_UNAVAILABLE
+                {
+                    track.set_state(WorkerState::Throttled);
+                    coord.notify_throttle();
+                    coord.return_gap(cursor, track.end.load(Ordering::Acquire));
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue 'outer;
+                }
+
+                if status != StatusCode::PARTIAL_CONTENT
+                    && !(status == StatusCode::OK && cursor == 0 && req_end == coord.total_size)
+                {
+                    retries += 1;
+                    if retries > 3 {
                         coord.return_gap(cursor, track.end.load(Ordering::Acquire));
-                        *coord.fatal_error.lock() =
-                            Some(format!("Worker {} failed: {}", track.id, err));
+                        *coord.fatal_error.lock() = Some(format!(
+                            "Unexpected HTTP {} while fetching range starting at {}",
+                            status, cursor
+                        ));
                         break 'outer;
                     }
                     track.set_state(WorkerState::Retrying);
-                    tokio::time::sleep(Duration::from_millis(250 * (1 << retries.min(4)))).await;
+                    tokio::time::sleep(Duration::from_millis(400 * retries as u64)).await;
                     continue;
                 }
+                r
             };
-
-            let status = resp.status();
-            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
-            {
-                track.set_state(WorkerState::Throttled);
-                coord.notify_throttle();
-                coord.return_gap(cursor, track.end.load(Ordering::Acquire));
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue 'outer;
-            }
-
-            if status != StatusCode::PARTIAL_CONTENT
-                && !(status == StatusCode::OK && cursor == 0 && req_end == coord.total_size)
-            {
-                retries += 1;
-                if retries > 3 {
-                    coord.return_gap(cursor, track.end.load(Ordering::Acquire));
-                    *coord.fatal_error.lock() = Some(format!(
-                        "Unexpected HTTP {} while fetching range starting at {}",
-                        status, cursor
-                    ));
-                    break 'outer;
-                }
-                track.set_state(WorkerState::Retrying);
-                tokio::time::sleep(Duration::from_millis(400 * retries as u64)).await;
-                continue;
-            }
 
             track.set_state(WorkerState::Downloading);
             track
@@ -1477,7 +1548,14 @@ async fn run_single_stream(
     control: Arc<ActiveControl>,
     snapshot: Arc<RwLock<DownloadSnapshot>>,
 ) -> Result<PathBuf> {
-    let writer = PositionalWriter::open_or_create(&save_dir, &filename, probe.total_size, false)?;
+    let dir_open = save_dir.clone();
+    let name_open = filename.clone();
+    let total_open = probe.total_size;
+    let writer = tokio::task::spawn_blocking(move || {
+        PositionalWriter::open_or_create(&dir_open, &name_open, total_open, false)
+    })
+    .await
+    .context("Storage open task panicked")??;
 
     let resp = if let Some(existing) = initial_response {
         existing
