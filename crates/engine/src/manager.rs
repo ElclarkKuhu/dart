@@ -1,5 +1,8 @@
 use crate::checksum::verify_checksum as run_checksum;
-use crate::http::{HttpClientConfig, infer_filename_from_url, probe_url as http_probe, set_http_config};
+use crate::http::{
+    HttpClientConfig, infer_filename_from_url, prewarm_http_clients, probe_url as http_probe,
+    set_http_config,
+};
 use crate::limiter::TokenBucket;
 use crate::scheduler::{ActiveControl, run_http_download};
 use crate::storage::{MetaCheckpoint, meta_path_for, part_path_for};
@@ -48,6 +51,7 @@ impl DownloadManager {
     pub fn new_with_data_dir(rt: Handle, data_dir: PathBuf) -> Arc<Self> {
         let settings = load_settings(&data_dir);
         set_http_config(HttpClientConfig::from(&settings));
+        rt.spawn_blocking(prewarm_http_clients);
         let global_limiter = TokenBucket::new(settings.global_speed_limit_bps);
         let torrent_runtime = Arc::new(TorrentRuntime::new(data_dir.clone()));
         let restored = load_state(&data_dir);
@@ -435,10 +439,10 @@ impl DownloadManager {
             self.order.write().insert(0, id);
         }
 
-        self.persist_state();
         if req.auto_start {
             self.pump_queue();
         }
+        self.persist_state();
         id
     }
 

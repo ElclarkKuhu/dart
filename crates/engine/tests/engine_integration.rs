@@ -765,3 +765,146 @@ async fn small_range_file_completes_in_single_http_request() {
     let out = std::fs::read(&done.save_path).unwrap();
     assert_eq!(hex::encode(Sha256::digest(&out)), expected_sha);
 }
+
+#[tokio::test]
+async fn large_file_reuses_2mb_probe_prefix_without_rerequesting_zero() {
+    let total = 4 * 1024 * 1024;
+    let data = Arc::new(deterministic_bytes(total));
+    let expected_sha = hex::encode(Sha256::digest(&*data));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let zero_start_reqs = Arc::new(AtomicUsize::new(0));
+
+    let data_srv = Arc::clone(&data);
+    let zero_srv = Arc::clone(&zero_start_reqs);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let d = Arc::clone(&data_srv);
+            let z = Arc::clone(&zero_srv);
+            tokio::spawn(async move {
+                while let Some(req) = read_http_request(&mut stream).await {
+                    if let Some((s, e)) = parse_range_header(&req, d.len()) {
+                        if s == 0 {
+                            z.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let body_len = e - s + 1;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {body_len}\r\nContent-Range: bytes {s}-{e}/{}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n",
+                            d.len()
+                        );
+                        if stream.write_all(hdr.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if stream.write_all(&d[s..=e]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = DownloadManager::new_with_data_dir(
+        tokio::runtime::Handle::current(),
+        tmp.path().join("state"),
+    );
+
+    let mut req = DownloadRequest::new(format!("http://{addr}/large.bin"), tmp.path().to_path_buf());
+    req.max_connections = 4;
+    let id = mgr.add_download(req);
+
+    let done = wait_for_status(&mgr, id, Duration::from_secs(10), |s| {
+        matches!(s, DownloadStatus::Completed | DownloadStatus::Failed(_))
+    })
+    .await;
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert_eq!(
+        zero_start_reqs.load(Ordering::SeqCst),
+        1,
+        "byte 0 should only be requested once (probe 206 prefix reused directly by Worker #1)"
+    );
+    let out = std::fs::read(&done.save_path).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&out)), expected_sha);
+}
+
+#[tokio::test]
+async fn explicit_probe_cache_skips_duplicate_probe_before_download() {
+    let total = 3 * 1024 * 1024;
+    let data = Arc::new(deterministic_bytes(total));
+    let expected_sha = hex::encode(Sha256::digest(&*data));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let zero_start_reqs = Arc::new(AtomicUsize::new(0));
+    let single_byte_probes = Arc::new(AtomicUsize::new(0));
+
+    let data_srv = Arc::clone(&data);
+    let zero_srv = Arc::clone(&zero_start_reqs);
+    let one_byte_srv = Arc::clone(&single_byte_probes);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let d = Arc::clone(&data_srv);
+            let z = Arc::clone(&zero_srv);
+            let o = Arc::clone(&one_byte_srv);
+            tokio::spawn(async move {
+                while let Some(req) = read_http_request(&mut stream).await {
+                    if let Some((s, e)) = parse_range_header(&req, d.len()) {
+                        if s == 0 && e == 0 {
+                            o.fetch_add(1, Ordering::SeqCst);
+                        } else if s == 0 {
+                            z.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let body_len = e - s + 1;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {body_len}\r\nContent-Range: bytes {s}-{e}/{}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n",
+                            d.len()
+                        );
+                        if stream.write_all(hdr.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        if stream.write_all(&d[s..=e]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let url = format!("http://{addr}/cached_probe.bin");
+    let probe = DownloadManager::probe_url(&url, &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(probe.total_size, Some(total as u64));
+    assert_eq!(single_byte_probes.load(Ordering::SeqCst), 1);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = DownloadManager::new_with_data_dir(
+        tokio::runtime::Handle::current(),
+        tmp.path().join("state"),
+    );
+
+    let mut req = DownloadRequest::new(url, tmp.path().to_path_buf());
+    req.max_connections = 4;
+    let id = mgr.add_download(req);
+
+    let done = wait_for_status(&mgr, id, Duration::from_secs(10), |s| {
+        matches!(s, DownloadStatus::Completed | DownloadStatus::Failed(_))
+    })
+    .await;
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert_eq!(
+        single_byte_probes.load(Ordering::SeqCst),
+        1,
+        "download should consume cached probe without issuing another 1-byte probe"
+    );
+    assert_eq!(
+        zero_start_reqs.load(Ordering::SeqCst),
+        1,
+        "workers should fetch byte 0 once without a duplicate 2 MiB probe request"
+    );
+    let out = std::fs::read(&done.save_path).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&out)), expected_sha);
+}
