@@ -465,12 +465,11 @@ impl Render for ProgressDialog {
             };
             let tab_body = match effective_tab {
                 DialogTab::Workers => {
-                    self.render_workers_tab(&snap, dark, sidebar_bg, border_col, muted, primary)
+                    self.render_workers_tab(&snap, dark, border_col, fg, muted, primary, cx)
                 }
                 DialogTab::Files => self.render_files_tab(
                     &snap,
                     dark,
-                    sidebar_bg,
                     card_bg,
                     border_col,
                     fg,
@@ -479,7 +478,7 @@ impl Render for ProgressDialog {
                     cx,
                 ),
                 DialogTab::Peers => {
-                    self.render_peers_tab(&snap, sidebar_bg, border_col, fg, muted)
+                    self.render_peers_tab(&snap, border_col, fg, muted, cx)
                 }
                 DialogTab::SpeedLimit => self.render_speed_limit_tab(&snap, muted, cx),
                 DialogTab::Details => {
@@ -582,12 +581,15 @@ impl Render for ProgressDialog {
                                             ),
                                     )
                                     .child(
-                                        div().text_color(muted).child(format!(
-                                            "Avg {}  •  Peak {}  •  Disk {}",
-                                            format_speed_dual(self.disp_avg_speed_bps),
-                                            format_speed_dual(self.disp_peak_bps),
-                                            format_speed(self.disp_disk_io_bps)
-                                        )),
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_color(muted)
+                                            .child(format!(
+                                                "Avg {}  •  Peak {}  •  Disk {}",
+                                                format_speed_dual(self.disp_avg_speed_bps),
+                                                format_speed_dual(self.disp_peak_bps),
+                                                format_speed(self.disp_disk_io_bps)
+                                            )),
                                     ),
                             )
                             .child(
@@ -617,6 +619,7 @@ impl Render for ProgressDialog {
                                             .justify_between()
                                             .items_end()
                                             .text_xs()
+                                            .font_family("Consolas")
                                             .text_color(muted)
                                             .child(format_speed(scale_max))
                                             .child(format_speed(scale_max / 2))
@@ -1164,6 +1167,7 @@ impl ProgressDialog {
         let kpi_card = |label: &'static str, hero: String, hero_col: Option<Hsla>, sub: String| {
             let mut h_el = div()
                 .text_size(px(16.0))
+                .font_family("Consolas")
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate();
             if let Some(c) = hero_col {
@@ -1177,11 +1181,24 @@ impl ProgressDialog {
                 .border_color(border_col)
                 .rounded(px(8.0))
                 .px_3()
-                .py_2()
+                .py_2p5()
                 .gap_0p5()
-                .child(div().text_xs().text_color(muted).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted)
+                        .child(label),
+                )
                 .child(h_el.child(hero))
-                .child(div().text_xs().text_color(muted).truncate().child(sub))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family("Consolas")
+                        .text_color(muted)
+                        .truncate()
+                        .child(sub),
+                )
         };
 
         if let Some(ref t) = snap.torrent {
@@ -1284,7 +1301,6 @@ impl ProgressDialog {
         &self,
         snap: &DownloadSnapshot,
         dark: bool,
-        sidebar_bg: Hsla,
         card_bg: Hsla,
         border_col: Hsla,
         fg: Hsla,
@@ -1292,8 +1308,14 @@ impl ProgressDialog {
         primary: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = cx.theme();
         let track_bg = if dark { hex(0x2D313A) } else { hex(0xDCE1EA) };
-        let primary_fg = cx.theme().primary_foreground;
+        let primary_fg = theme.primary_foreground;
+        let list_bg = theme.colors.list;
+        let list_even = theme.colors.list_even;
+        let list_hover = theme.list_hover;
+        let row_border = theme.table_row_border;
+        let table_head_bg = theme.table_head;
         let files = snap
             .torrent
             .as_ref()
@@ -1308,7 +1330,8 @@ impl ProgressDialog {
 
         let rows: Vec<_> = files
             .iter()
-            .map(|f| {
+            .enumerate()
+            .map(|(idx, f)| {
                 let file_idx = f.index;
                 let checked = f.selected;
                 let fpct = if f.length > 0 {
@@ -1327,9 +1350,15 @@ impl ProgressDialog {
                 };
                 let sel_snapshot = current_selected.clone();
 
+                let rbg = if idx % 2 == 1 { list_even } else { list_bg };
                 h_flex()
                     .id(SharedString::from(format!("pd-tf-{file_idx}")))
-                    .h(px(24.0))
+                    .h(px(28.0))
+                    .px_3()
+                    .bg(rbg)
+                    .border_b_1()
+                    .border_color(row_border)
+                    .hover(move |h| h.bg(list_hover))
                     .items_center()
                     .text_xs()
                     .gap_2()
@@ -1456,9 +1485,7 @@ impl ProgressDialog {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .px_3()
-                .py_1()
-                .child(v_flex().gap_0p5().children(rows))
+                .child(v_flex().children(rows))
                 .into_any_element()
         };
 
@@ -1467,18 +1494,19 @@ impl ProgressDialog {
             .min_h_0()
             .child(
                 h_flex()
-                    .h(px(24.0))
+                    .h(px(26.0))
                     .px_3()
-                    .bg(sidebar_bg.opacity(0.4))
+                    .bg(table_head_bg)
                     .border_b_1()
                     .border_color(border_col)
                     .items_center()
                     .gap_2()
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
                     .child(div().flex_1().child("File"))
-                    .child(div().w(px(106.0)).child("Progress"))
-                    .child(div().w(px(132.0)).text_right().child("Size")),
+                    .child(div().w(px(106.0)).flex_shrink_0().child("Progress"))
+                    .child(div().w(px(132.0)).flex_shrink_0().text_right().child("Size")),
             )
             .child(body)
             .into_any_element()
@@ -1487,11 +1515,17 @@ impl ProgressDialog {
     fn render_peers_tab(
         &self,
         snap: &DownloadSnapshot,
-        sidebar_bg: Hsla,
         border_col: Hsla,
         fg: Hsla,
         muted: Hsla,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = cx.theme();
+        let list_bg = theme.colors.list;
+        let list_even = theme.colors.list_even;
+        let list_hover = theme.list_hover;
+        let row_border = theme.table_row_border;
+        let table_head_bg = theme.table_head;
         let torrent_accent = hex(0x1EA896);
         let err_red = hex(0xDC4C46);
         let peers: &[TorrentPeerInfo] = snap
@@ -1502,7 +1536,8 @@ impl ProgressDialog {
 
         let rows: Vec<_> = peers
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(idx, p)| {
                 let (state_lbl, state_col) = peer_state_style(&p.state, muted);
                 let transport_tag = p.transport.as_deref().map(format_peer_transport);
                 let client_label = p
@@ -1525,9 +1560,15 @@ impl ProgressDialog {
                 } else {
                     "—".to_string()
                 };
+                let rbg = if idx % 2 == 1 { list_even } else { list_bg };
 
                 h_flex()
-                    .h(px(24.0))
+                    .h(px(28.0))
+                    .px_3()
+                    .bg(rbg)
+                    .border_b_1()
+                    .border_color(row_border)
+                    .hover(move |h| h.bg(list_hover))
                     .items_center()
                     .text_xs()
                     .gap_2()
@@ -1573,9 +1614,9 @@ impl ProgressDialog {
                             .items_center()
                             .child(
                                 div()
-                                    .px_1p5()
+                                    .px_2()
                                     .py_0p5()
-                                    .rounded_sm()
+                                    .rounded_full()
                                     .bg(state_col.opacity(0.14))
                                     .text_color(state_col)
                                     .font_weight(FontWeight::MEDIUM)
@@ -1667,9 +1708,7 @@ impl ProgressDialog {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .px_3()
-                .py_1()
-                .child(v_flex().gap_0p5().children(rows))
+                .child(v_flex().children(rows))
                 .into_any_element()
         };
 
@@ -1678,20 +1717,21 @@ impl ProgressDialog {
             .min_h_0()
             .child(
                 h_flex()
-                    .h(px(24.0))
+                    .h(px(26.0))
                     .px_3()
-                    .bg(sidebar_bg.opacity(0.4))
+                    .bg(table_head_bg)
                     .border_b_1()
                     .border_color(border_col)
                     .items_center()
                     .gap_2()
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
                     .child(div().flex_1().child("Peer"))
-                    .child(div().w(px(78.0)).child("State"))
-                    .child(div().w(px(84.0)).text_right().child("Down Speed"))
-                    .child(div().w(px(80.0)).text_right().child("Downloaded"))
-                    .child(div().w(px(72.0)).text_right().child("Conns / Err")),
+                    .child(div().w(px(78.0)).flex_shrink_0().child("State"))
+                    .child(div().w(px(84.0)).flex_shrink_0().text_right().child("Speed"))
+                    .child(div().w(px(80.0)).flex_shrink_0().text_right().child("Downloaded"))
+                    .child(div().w(px(72.0)).flex_shrink_0().text_right().child("Conns / Err")),
             )
             .child(body)
             .into_any_element()
@@ -1702,17 +1742,25 @@ impl ProgressDialog {
         &self,
         snap: &DownloadSnapshot,
         dark: bool,
-        sidebar_bg: Hsla,
         border_col: Hsla,
+        fg: Hsla,
         muted: Hsla,
         primary: Hsla,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = cx.theme();
+        let list_bg = theme.colors.list;
+        let list_even = theme.colors.list_even;
+        let list_hover = theme.list_hover;
+        let row_border = theme.table_row_border;
+        let table_head_bg = theme.table_head;
         let track_bg = if dark { hex(0x2D313A) } else { hex(0xDCE1EA) };
 
         let rows: Vec<_> = snap
             .workers
             .iter()
-            .map(|w| {
+            .enumerate()
+            .map(|(idx, w)| {
                 let seg_pct = if w.end > w.start {
                     (((w.current.saturating_sub(w.start)) as f64 / (w.end - w.start) as f64)
                         * 100.0)
@@ -1734,8 +1782,14 @@ impl ProgressDialog {
                     .map(|(_, v)| *v)
                     .unwrap_or(w.speed_bps);
 
+                let rbg = if idx % 2 == 1 { list_even } else { list_bg };
                 h_flex()
-                    .h(px(24.0))
+                    .h(px(28.0))
+                    .px_3()
+                    .bg(rbg)
+                    .border_b_1()
+                    .border_color(row_border)
+                    .hover(move |h| h.bg(list_hover))
                     .items_center()
                     .text_xs()
                     .gap_2()
@@ -1744,9 +1798,11 @@ impl ProgressDialog {
                             .items_center()
                             .gap_1p5()
                             .w(px(42.0))
+                            .flex_shrink_0()
                             .child(div().size(px(6.0)).rounded_full().bg(dot_color))
                             .child(
                                 div()
+                                    .font_family("Consolas")
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(format!("#{}", w.id)),
                             ),
@@ -1767,12 +1823,13 @@ impl ProgressDialog {
                     .child(
                         h_flex()
                             .w(px(100.0))
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1p5()
                             .child(
                                 div()
                                     .flex_1()
-                                    .h(px(4.0))
+                                    .h(px(5.0))
                                     .rounded_full()
                                     .bg(track_bg)
                                     .overflow_hidden()
@@ -1780,24 +1837,44 @@ impl ProgressDialog {
                                         div()
                                             .h_full()
                                             .w(relative(seg_pct / 100.0))
+                                            .rounded_full()
                                             .bg(dot_color),
                                     ),
                             )
                             .child(
                                 div()
-                                    .w(px(30.0))
+                                    .w(px(32.0))
                                     .font_family("Consolas")
                                     .text_color(muted)
                                     .text_right()
                                     .child(format!("{seg_pct:.0}%")),
                             ),
                     )
-                    .child(div().w(px(78.0)).text_color(dot_color).child(w.state.label()))
+                    .child(
+                        h_flex()
+                            .w(px(86.0))
+                            .flex_shrink_0()
+                            .items_center()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(dot_color.opacity(0.14))
+                                    .text_color(dot_color)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(w.state.label()),
+                            ),
+                    )
                     .child(
                         div()
                             .w(px(144.0))
+                            .flex_shrink_0()
                             .font_family("Consolas")
+                            .text_color(if w_speed > 0 { fg } else { muted })
                             .text_right()
+                            .truncate()
                             .child(format_speed_dual(w_speed)),
                     )
             })
@@ -1849,9 +1926,7 @@ impl ProgressDialog {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .px_3()
-                .py_1()
-                .child(v_flex().gap_0p5().children(rows))
+                .child(v_flex().children(rows))
                 .into_any_element()
         };
 
@@ -1860,20 +1935,21 @@ impl ProgressDialog {
             .min_h_0()
             .child(
                 h_flex()
-                    .h(px(24.0))
+                    .h(px(26.0))
                     .px_3()
-                    .bg(sidebar_bg.opacity(0.4))
+                    .bg(table_head_bg)
                     .border_b_1()
                     .border_color(border_col)
                     .items_center()
                     .gap_2()
                     .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child(div().w(px(42.0)).child("#"))
+                    .child(div().w(px(42.0)).flex_shrink_0().child("#"))
                     .child(div().flex_1().child("Range"))
-                    .child(div().w(px(100.0)).child("Done"))
-                    .child(div().w(px(78.0)).child("State"))
-                    .child(div().w(px(144.0)).text_right().child("Speed")),
+                    .child(div().w(px(100.0)).flex_shrink_0().child("Done"))
+                    .child(div().w(px(86.0)).flex_shrink_0().child("State"))
+                    .child(div().w(px(144.0)).flex_shrink_0().text_right().child("Speed")),
             )
             .child(body)
             .into_any_element()

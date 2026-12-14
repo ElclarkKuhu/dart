@@ -657,8 +657,8 @@ impl Render for MainWindow {
             has_search,
             cx,
         );
-        let sidebar = self.render_sidebar(dark, sidebar_bg, border_col, muted, primary, active_cnt, total_speed, cx);
-        let table_header = self.render_table_header(table_head_bg, border_col, muted, cx);
+        let sidebar = self.render_sidebar(dark, sidebar_bg, card_bg, border_col, muted, primary, active_cnt, total_speed, cx);
+        let table_header = self.render_table_header(table_head_bg, border_col, fg, muted, primary, cx);
 
         let is_empty_list = filtered.is_empty();
         let has_any = !self.snapshots.is_empty();
@@ -727,30 +727,79 @@ impl Render for MainWindow {
                                                 col.child(
                                                     v_flex()
                                                         .py_16()
+                                                        .px_4()
                                                         .items_center()
                                                         .justify_center()
-                                                        .gap_1()
+                                                        .gap_2p5()
                                                         .child(
                                                             div()
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(muted)
-                                                                .child(if has_any {
-                                                                    "No matching downloads"
-                                                                } else {
-                                                                    "No downloads"
-                                                                }),
+                                                                .size(px(44.0))
+                                                                .rounded_full()
+                                                                .bg(card_bg)
+                                                                .border_1()
+                                                                .border_color(border_col)
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .child(ui_icon(
+                                                                    if has_any { ICON_SEARCH } else { ICON_INBOX },
+                                                                    20.0,
+                                                                    muted,
+                                                                )),
                                                         )
                                                         .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(muted)
-                                                                .child(if has_any {
-                                                                    "Clear the search filter or select another category."
-                                                                } else {
-                                                                    "Click Add Download to start an HTTP, stream, or torrent download."
-                                                                }),
-                                                        ),
+                                                            v_flex()
+                                                                .items_center()
+                                                                .gap_1()
+                                                                .child(
+                                                                    div()
+                                                                        .text_sm()
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(fg)
+                                                                        .child(if has_any {
+                                                                            "No matching downloads"
+                                                                        } else {
+                                                                            "No downloads yet"
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(muted)
+                                                                        .child(if has_any {
+                                                                            "Clear the search filter or switch to another category."
+                                                                        } else {
+                                                                            "Add an HTTP link, HLS/DASH stream, or torrent to get started."
+                                                                        }),
+                                                                ),
+                                                        )
+                                                        .child(if has_any {
+                                                            Button::new("empty-reset-filter")
+                                                                .secondary()
+                                                                .small()
+                                                                .icon(btn_icon(ICON_CLOSE))
+                                                                .label("Reset Filters")
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.filter = SidebarFilter::All;
+                                                                    this.search_input.update(cx, |st, cx| {
+                                                                        st.set_value("", window, cx)
+                                                                    });
+                                                                    cx.notify();
+                                                                }))
+                                                                .into_any_element()
+                                                        } else {
+                                                            Button::new("empty-add-download")
+                                                                .primary()
+                                                                .small()
+                                                                .icon(btn_icon(ICON_PLUS))
+                                                                .label("Add Download")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    let mgr = Arc::clone(&this.manager);
+                                                                    let rt = this.rt.clone();
+                                                                    cx.defer(move |cx| open_add_window(mgr, rt, cx));
+                                                                }))
+                                                                .into_any_element()
+                                                        }),
                                                 )
                                             })
                                             .children(table_rows),
@@ -778,7 +827,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         h_flex()
-            .h(px(42.0))
+            .h(px(46.0))
             .px_3()
             .bg(sidebar_bg)
             .border_b_1()
@@ -892,9 +941,9 @@ impl MainWindow {
                     .gap_1p5()
                     .child(
                         h_flex()
-                            .w(px(220.0))
+                            .w(px(236.0))
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(ui_icon(ICON_SEARCH, 13.0, muted))
                             .child(div().flex_1().child(Input::new(&self.search_input).xsmall()))
                             .when(has_search, |row| {
@@ -955,6 +1004,7 @@ impl MainWindow {
         &self,
         dark: bool,
         sidebar_bg: Hsla,
+        card_bg: Hsla,
         border_col: Hsla,
         muted: Hsla,
         primary: Hsla,
@@ -980,7 +1030,7 @@ impl MainWindow {
             rows.push(
                 div()
                     .id(SharedString::from(format!("nav-{:?}", f)))
-                    .h(px(30.0))
+                    .h(px(32.0))
                     .px_2()
                     .rounded_md()
                     .cursor_pointer()
@@ -1000,10 +1050,17 @@ impl MainWindow {
                                 h_flex()
                                     .items_center()
                                     .gap_2()
-                                    .when(active, |r| {
-                                        r.child(div().w(px(3.0)).h(px(14.0)).rounded_full().bg(primary))
-                                    })
-                                    .when(!active, |r| r.child(div().w(px(3.0))))
+                                    .child(
+                                        div()
+                                            .w(px(3.0))
+                                            .h(px(14.0))
+                                            .rounded_full()
+                                            .bg(if active {
+                                                primary
+                                            } else {
+                                                hsla(0.0, 0.0, 0.0, 0.0)
+                                            }),
+                                    )
                                     .child(ui_icon(
                                         f.icon(),
                                         14.0,
@@ -1021,8 +1078,24 @@ impl MainWindow {
                             )
                             .child(
                                 div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(if active {
+                                        primary.opacity(0.16)
+                                    } else if count > 0 {
+                                        border_col.opacity(0.45)
+                                    } else {
+                                        hsla(0.0, 0.0, 0.0, 0.0)
+                                    })
                                     .font_family("Consolas")
-                                    .text_color(if active { primary } else { muted })
+                                    .text_color(if active {
+                                        primary
+                                    } else if count > 0 {
+                                        muted
+                                    } else {
+                                        muted.opacity(0.55)
+                                    })
                                     .child(count.to_string()),
                             ),
                     ),
@@ -1032,24 +1105,34 @@ impl MainWindow {
         let global_history: Vec<u64> = self.global_speed_history.iter().copied().collect();
 
         v_flex()
-            .w(px(176.0))
+            .w(px(188.0))
             .h_full()
             .bg(sidebar_bg)
             .border_r_1()
             .border_color(border_col)
             .p_2()
             .gap_0p5()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted.opacity(0.8))
+                    .child("DOWNLOADS"),
+            )
             .children(rows)
             .child(div().flex_1())
             .child(
                 v_flex()
-                    .pt_2()
-                    .border_t_1()
+                    .bg(card_bg)
+                    .border_1()
                     .border_color(border_col)
-                    .gap_1()
+                    .rounded(px(8.0))
+                    .p_2()
+                    .gap_1p5()
                     .child(
                         v_flex()
-                            .px_1()
                             .gap_0p5()
                             .child(
                                 h_flex()
@@ -1058,35 +1141,56 @@ impl MainWindow {
                                     .child(
                                         div()
                                             .text_xs()
+                                            .font_family("Consolas")
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(format_speed(total_speed)),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("{active_cnt} active")),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(if active_cnt > 0 {
+                                                        primary
+                                                    } else {
+                                                        muted.opacity(0.45)
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!("{active_cnt} active")),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
                                     .text_xs()
+                                    .font_family("Consolas")
                                     .text_color(muted)
                                     .child(format_bitrate(total_speed)),
                             ),
                     )
-                    .child(speed_sparkline(&global_history, px(32.0), dark)),
+                    .child(speed_sparkline(&global_history, px(34.0), dark)),
             )
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_table_header(
         &self,
         head_bg: Hsla,
         border_col: Hsla,
+        fg: Hsla,
         muted: Hsla,
+        primary: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let hover_bg = cx.theme().list_hover;
         let sort_icon = if self.sort_asc {
             ICON_CHEVRON_UP
         } else {
@@ -1101,11 +1205,14 @@ impl MainWindow {
             let active = cur_col == col;
             h_flex()
                 .id(id)
-                .h_full()
+                .h(px(24.0))
+                .px_1p5()
+                .rounded_sm()
                 .items_center()
                 .when(right, |d| d.justify_end())
                 .gap_1()
                 .cursor_pointer()
+                .hover(move |h| h.bg(hover_bg))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_sort(col, cx);
                 }))
@@ -1117,28 +1224,81 @@ impl MainWindow {
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .text_color(muted)
+                        .text_color(if active { fg } else { muted })
                         .child(label),
                 )
-                .when(active, |d| d.child(ui_icon(sort_icon, 11.0, muted)))
+                .when(active, |d| d.child(ui_icon(sort_icon, 11.0, primary)))
         };
 
         h_flex()
-            .h(px(28.0))
+            .h(px(32.0))
             .px_3()
             .bg(head_bg)
             .border_b_1()
             .border_color(border_col)
             .items_center()
             .gap_2()
-            .child(div().flex_1().min_w(px(180.0)).h_full().child(col_hdr("hdr-name", SortCol::Name, "Name", false)))
-            .child(div().w(px(136.0)).h_full().child(col_hdr("hdr-size", SortCol::Size, "Size", true)))
-            .child(div().w(px(164.0)).h_full().child(col_hdr("hdr-prog", SortCol::Progress, "Progress", false)))
-            .child(div().w(px(96.0)).h_full().child(col_hdr("hdr-speed", SortCol::Speed, "Speed", true)))
-            .child(div().w(px(62.0)).h_full().child(col_hdr("hdr-eta", SortCol::Eta, "ETA", true)))
-            .child(div().w(px(56.0)).h_full().child(col_hdr("hdr-conns", SortCol::Conns, "Conns", true)))
-            .child(div().w(px(86.0)).h_full().child(col_hdr("hdr-status", SortCol::Status, "Status", false)))
-            .child(div().w(px(78.0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .flex()
+                    .items_center()
+                    .child(col_hdr("hdr-name", SortCol::Name, "Name", false)),
+            )
+            .child(
+                div()
+                    .w(px(144.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(col_hdr("hdr-size", SortCol::Size, "Size", true)),
+            )
+            .child(
+                div()
+                    .w(px(172.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(col_hdr("hdr-prog", SortCol::Progress, "Progress", false)),
+            )
+            .child(
+                div()
+                    .w(px(108.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(col_hdr("hdr-speed", SortCol::Speed, "Speed", true)),
+            )
+            .child(
+                div()
+                    .w(px(72.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(col_hdr("hdr-eta", SortCol::Eta, "ETA", true)),
+            )
+            .child(
+                div()
+                    .w(px(60.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(col_hdr("hdr-conns", SortCol::Conns, "Conns", true)),
+            )
+            .child(
+                div()
+                    .w(px(96.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(col_hdr("hdr-status", SortCol::Status, "Status", false)),
+            )
+            .child(div().w(px(82.0)).flex_shrink_0())
             .into_any_element()
     }
 
@@ -1192,13 +1352,15 @@ impl MainWindow {
             if let Some(ref t) = snap.torrent {
                 if is_seeding {
                     v_flex()
-                        .w(px(96.0))
+                        .w(px(108.0))
+                        .flex_shrink_0()
                         .items_end()
                         .justify_center()
                         .child(
                             div()
                                 .text_xs()
                                 .font_family("Consolas")
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(torrent_accent)
                                 .child(format!("↑ {}", format_speed(disp.upload_speed_bps))),
                         )
@@ -1212,13 +1374,15 @@ impl MainWindow {
                         .into_any_element()
                 } else {
                     v_flex()
-                        .w(px(96.0))
+                        .w(px(108.0))
+                        .flex_shrink_0()
                         .items_end()
                         .justify_center()
                         .child(
                             div()
                                 .text_xs()
                                 .font_family("Consolas")
+                                .font_weight(FontWeight::MEDIUM)
                                 .child(format!("↓ {}", format_speed(disp.speed_bps))),
                         )
                         .child(
@@ -1232,13 +1396,15 @@ impl MainWindow {
                 }
             } else {
                 v_flex()
-                    .w(px(96.0))
+                    .w(px(108.0))
+                    .flex_shrink_0()
                     .items_end()
                     .justify_center()
                     .child(
                         div()
                             .text_xs()
                             .font_family("Consolas")
+                            .font_weight(FontWeight::MEDIUM)
                             .child(format_speed(disp.speed_bps)),
                     )
                     .child(
@@ -1252,9 +1418,11 @@ impl MainWindow {
             }
         } else {
             div()
-                .w(px(96.0))
+                .w(px(108.0))
+                .flex_shrink_0()
                 .text_xs()
                 .font_family("Consolas")
+                .text_color(theme.muted_foreground.opacity(0.6))
                 .text_right()
                 .child("—")
                 .into_any_element()
@@ -1287,7 +1455,7 @@ impl MainWindow {
 
         div()
             .id(SharedString::from(format!("trow-{id}")))
-            .h(px(40.0))
+            .h(px(44.0))
             .px_3()
             .bg(row_bg)
             .border_b_1()
@@ -1310,19 +1478,44 @@ impl MainWindow {
                     .child(
                         h_flex()
                             .flex_1()
-                            .min_w(px(180.0))
+                            .min_w(px(200.0))
                             .items_center()
                             .gap_2()
-                            .when(is_selected, |r| {
-                                r.child(div().w(px(2.0)).h(px(18.0)).rounded_full().bg(theme.primary))
-                            })
-                            .child(ui_icon(ft_icon, 15.0, ft_col))
+                            .child(
+                                div()
+                                    .w(px(3.0))
+                                    .h(px(20.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(if is_selected {
+                                        theme.primary
+                                    } else {
+                                        hsla(0.0, 0.0, 0.0, 0.0)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .size(px(26.0))
+                                    .rounded_md()
+                                    .bg(ft_col.opacity(0.12))
+                                    .border_1()
+                                    .border_color(ft_col.opacity(0.24))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(ui_icon(ft_icon, 14.0, ft_col)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
                                     .truncate()
                                     .child(snap.filename.clone()),
                             )
@@ -1330,7 +1523,9 @@ impl MainWindow {
                                 r.child(
                                     div()
                                         .px_1p5()
+                                        .py_0p5()
                                         .rounded_sm()
+                                        .flex_shrink_0()
                                         .bg(if is_torrent_tag {
                                             torrent_accent.opacity(0.16)
                                         } else {
@@ -1346,7 +1541,7 @@ impl MainWindow {
                                         } else {
                                             theme.muted_foreground
                                         })
-                                        .text_xs()
+                                        .text_size(px(10.0))
                                         .child(tag),
                                 )
                             }),
@@ -1354,7 +1549,8 @@ impl MainWindow {
                     // Size column
                     .child(
                         div()
-                            .w(px(136.0))
+                            .w(px(144.0))
+                            .flex_shrink_0()
                             .text_xs()
                             .font_family("Consolas")
                             .text_color(theme.muted_foreground)
@@ -1365,7 +1561,8 @@ impl MainWindow {
                     // Progress column
                     .child(
                         h_flex()
-                            .w(px(164.0))
+                            .w(px(172.0))
+                            .flex_shrink_0()
                             .items_center()
                             .gap_2()
                             .child(
@@ -1376,13 +1573,14 @@ impl MainWindow {
                                     div()
                                         .w_full()
                                         .h(px(6.0))
-                                        .rounded_sm()
+                                        .rounded_full()
                                         .bg(track)
                                         .overflow_hidden()
                                         .child(
                                             div()
                                                 .h_full()
                                                 .w(relative(pct / 100.0))
+                                                .rounded_full()
                                                 .bg(status_color),
                                         )
                                         .into_any_element()
@@ -1390,10 +1588,15 @@ impl MainWindow {
                             )
                             .child(
                                 div()
-                                    .w(px(42.0))
+                                    .w(px(46.0))
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .font_family("Consolas")
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(if is_active || is_selected {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
                                     .text_right()
                                     .child(format!("{pct:.1}%")),
                             ),
@@ -1403,40 +1606,53 @@ impl MainWindow {
                     // ETA column
                     .child(
                         div()
-                            .w(px(62.0))
+                            .w(px(72.0))
+                            .flex_shrink_0()
                             .text_xs()
                             .font_family("Consolas")
-                            .text_color(theme.muted_foreground)
+                            .text_color(if is_active {
+                                theme.muted_foreground
+                            } else {
+                                theme.muted_foreground.opacity(0.6)
+                            })
                             .text_right()
+                            .truncate()
                             .child(eta_str),
                     )
                     // Connections column
                     .child(
                         div()
-                            .w(px(56.0))
+                            .w(px(60.0))
+                            .flex_shrink_0()
                             .text_xs()
                             .font_family("Consolas")
-                            .text_color(theme.muted_foreground)
+                            .text_color(if is_active {
+                                theme.muted_foreground
+                            } else {
+                                theme.muted_foreground.opacity(0.6)
+                            })
                             .text_right()
+                            .truncate()
                             .child(conns_str),
                     )
                     // Status column
                     .child(
                         div()
-                            .w(px(86.0))
+                            .w(px(96.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .child(
                                 h_flex()
                                     .px_2()
                                     .py_0p5()
-                                    .rounded_md()
+                                    .rounded_full()
                                     .bg(status_color.opacity(0.12))
                                     .border_1()
                                     .border_color(status_color.opacity(0.26))
                                     .items_center()
                                     .gap_1p5()
-                                    .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                                    .child(div().size(px(6.0)).rounded_full().bg(status_color).flex_shrink_0())
                                     .child(
                                         div()
                                             .text_xs()
@@ -1454,7 +1670,8 @@ impl MainWindow {
                     // Row actions column (3 compact ghost icon buttons)
                     .child(
                         h_flex()
-                            .w(px(78.0))
+                            .w(px(82.0))
+                            .flex_shrink_0()
                             .justify_end()
                             .items_center()
                             .gap_0p5()
@@ -1572,7 +1789,7 @@ impl MainWindow {
             self.details_tab
         };
 
-        let tab_btn = |tab: DetailsTab, label: String| {
+        let tab_btn = |tab: DetailsTab, label: &'static str, count_badge: Option<usize>| {
             let active = effective_tab == tab;
             let fg = cx.theme().foreground;
             v_flex()
@@ -1586,15 +1803,36 @@ impl MainWindow {
                 }))
                 .child(div().h(px(2.0)))
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active { fg } else { muted })
-                        .child(label),
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if active { fg } else { muted })
+                                .child(label),
+                        )
+                        .when_some(count_badge, |row, cnt| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .rounded_full()
+                                    .bg(if active {
+                                        primary.opacity(0.16)
+                                    } else {
+                                        border_col.opacity(0.55)
+                                    })
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(if active { primary } else { muted })
+                                    .child(cnt.to_string()),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -1790,9 +2028,15 @@ impl MainWindow {
             }
 
             DetailsTab::Files => {
+                let theme = cx.theme();
                 let track_bg = if dark { hex(0x2D313A) } else { hex(0xDCE1EA) };
-                let fg = cx.theme().foreground;
-                let primary_fg = cx.theme().primary_foreground;
+                let fg = theme.foreground;
+                let primary_fg = theme.primary_foreground;
+                let list_bg = theme.colors.list;
+                let list_even = theme.colors.list_even;
+                let list_hover = theme.list_hover;
+                let row_border = theme.table_row_border;
+                let table_head_bg = theme.table_head;
                 let files = snap
                     .torrent
                     .as_ref()
@@ -1807,7 +2051,8 @@ impl MainWindow {
 
                 let rows: Vec<_> = files
                     .iter()
-                    .map(|f| {
+                    .enumerate()
+                    .map(|(idx, f)| {
                         let file_idx = f.index;
                         let checked = f.selected;
                         let fpct = if f.length > 0 {
@@ -1825,11 +2070,16 @@ impl MainWindow {
                             primary
                         };
                         let sel_snap = selected_indices.clone();
+                        let rbg = if idx % 2 == 1 { list_even } else { list_bg };
 
                         h_flex()
                             .id(SharedString::from(format!("insp-tf-{file_idx}")))
-                            .px_2()
-                            .py_0p5()
+                            .h(px(28.0))
+                            .px_4()
+                            .bg(rbg)
+                            .border_b_1()
+                            .border_color(row_border)
+                            .hover(move |h| h.bg(list_hover))
                             .text_xs()
                             .items_center()
                             .gap_2()
@@ -1866,7 +2116,7 @@ impl MainWindow {
                             })
                             .child(
                                 div()
-                                    .size(px(13.0))
+                                    .size(px(14.0))
                                     .rounded_sm()
                                     .border_1()
                                     .border_color(if checked { primary } else { border_col })
@@ -1889,13 +2139,14 @@ impl MainWindow {
                             )
                             .child(
                                 h_flex()
-                                    .w(px(110.0))
+                                    .w(px(124.0))
+                                    .flex_shrink_0()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .flex_1()
-                                            .h(px(4.0))
+                                            .h(px(5.0))
                                             .rounded_full()
                                             .bg(track_bg)
                                             .overflow_hidden()
@@ -1903,12 +2154,13 @@ impl MainWindow {
                                                 div()
                                                     .h_full()
                                                     .w(relative(fpct / 100.0))
+                                                    .rounded_full()
                                                     .bg(bar_col),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .w(px(32.0))
+                                            .w(px(34.0))
                                             .font_family("Consolas")
                                             .text_color(muted)
                                             .text_right()
@@ -1917,7 +2169,8 @@ impl MainWindow {
                             )
                             .child(
                                 div()
-                                    .w(px(136.0))
+                                    .w(px(144.0))
+                                    .flex_shrink_0()
                                     .font_family("Consolas")
                                     .text_color(muted)
                                     .text_right()
@@ -1932,33 +2185,59 @@ impl MainWindow {
                     .collect();
 
                 let empty = rows.is_empty();
-                div()
-                    .id("details-files-scroll")
+                v_flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px_4()
-                    .py_2()
                     .child(
-                        v_flex()
-                            .gap_0p5()
-                            .when(empty, |col| {
-                                col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .py_3()
-                                        .child("Waiting for torrent metadata from peers..."),
-                                )
-                            })
-                            .children(rows),
+                        h_flex()
+                            .h(px(26.0))
+                            .px_4()
+                            .bg(table_head_bg)
+                            .border_b_1()
+                            .border_color(border_col)
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(muted)
+                            .child(div().flex_1().child("File"))
+                            .child(div().w(px(124.0)).flex_shrink_0().child("Progress"))
+                            .child(div().w(px(144.0)).flex_shrink_0().text_right().child("Size")),
+                    )
+                    .child(
+                        div()
+                            .id("details-files-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .when(empty, |col| {
+                                        col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .px_4()
+                                                .py_3()
+                                                .child("Waiting for torrent metadata from peers..."),
+                                        )
+                                    })
+                                    .children(rows),
+                            ),
                     )
                     .into_any_element()
             }
 
             DetailsTab::Connections => {
+                let theme = cx.theme();
+                let fg = theme.foreground;
+                let list_bg = theme.colors.list;
+                let list_even = theme.colors.list_even;
+                let list_hover = theme.list_hover;
+                let row_border = theme.table_row_border;
+                let table_head_bg = theme.table_head;
+
                 if let Some(ref t) = snap.torrent {
-                    let fg = cx.theme().foreground;
                     let torrent_accent = hex(0x1EA896);
                     let err_red = hex(0xDC4C46);
                     let summary_text = format!(
@@ -1976,7 +2255,8 @@ impl MainWindow {
                     let peer_rows: Vec<_> = t
                         .peers
                         .iter()
-                        .map(|p| {
+                        .enumerate()
+                        .map(|(idx, p)| {
                             let (state_lbl, state_col) = peer_state_style(&p.state, muted);
                             let transport_tag = p.transport.as_deref().map(format_peer_transport);
                             let client_str = p
@@ -2001,9 +2281,15 @@ impl MainWindow {
                             } else {
                                 "—".to_string()
                             };
+                            let rbg = if idx % 2 == 1 { list_even } else { list_bg };
 
                             h_flex()
-                                .h(px(22.0))
+                                .h(px(26.0))
+                                .px_4()
+                                .bg(rbg)
+                                .border_b_1()
+                                .border_color(row_border)
+                                .hover(move |h| h.bg(list_hover))
                                 .items_center()
                                 .text_xs()
                                 .gap_2()
@@ -2026,6 +2312,7 @@ impl MainWindow {
                                                     .px_1()
                                                     .rounded_sm()
                                                     .bg(border_col.opacity(0.45))
+                                                    .text_size(px(10.0))
                                                     .text_color(muted)
                                                     .flex_shrink_0()
                                                     .child(tag),
@@ -2034,7 +2321,7 @@ impl MainWindow {
                                 )
                                 .child(
                                     div()
-                                        .w(px(116.0))
+                                        .w(px(120.0))
                                         .flex_shrink_0()
                                         .text_color(muted)
                                         .truncate()
@@ -2042,13 +2329,14 @@ impl MainWindow {
                                 )
                                 .child(
                                     h_flex()
-                                        .w(px(76.0))
+                                        .w(px(80.0))
                                         .flex_shrink_0()
                                         .items_center()
                                         .child(
                                             div()
-                                                .px_1p5()
-                                                .rounded_sm()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
                                                 .bg(state_col.opacity(0.14))
                                                 .text_color(state_col)
                                                 .font_weight(FontWeight::MEDIUM)
@@ -2058,7 +2346,7 @@ impl MainWindow {
                                 )
                                 .child(
                                     div()
-                                        .w(px(80.0))
+                                        .w(px(84.0))
                                         .flex_shrink_0()
                                         .font_family("Consolas")
                                         .text_color(if p.down_speed_bps > 0 { fg } else { muted })
@@ -2068,7 +2356,7 @@ impl MainWindow {
                                 )
                                 .child(
                                     div()
-                                        .w(px(74.0))
+                                        .w(px(78.0))
                                         .flex_shrink_0()
                                         .font_family("Consolas")
                                         .text_color(if p.up_speed_bps > 0 {
@@ -2082,7 +2370,7 @@ impl MainWindow {
                                 )
                                 .child(
                                     div()
-                                        .w(px(76.0))
+                                        .w(px(80.0))
                                         .flex_shrink_0()
                                         .font_family("Consolas")
                                         .text_color(if p.fetched_bytes > 0 { fg } else { muted })
@@ -2092,7 +2380,7 @@ impl MainWindow {
                                 )
                                 .child(
                                     h_flex()
-                                        .w(px(62.0))
+                                        .w(px(66.0))
                                         .flex_shrink_0()
                                         .justify_end()
                                         .items_center()
@@ -2139,6 +2427,7 @@ impl MainWindow {
                                         .flex_1()
                                         .min_w_0()
                                         .text_xs()
+                                        .font_family("Consolas")
                                         .text_color(muted)
                                         .truncate()
                                         .child(summary_text),
@@ -2146,22 +2435,23 @@ impl MainWindow {
                         )
                         .child(
                             h_flex()
-                                .h(px(22.0))
+                                .h(px(26.0))
                                 .px_4()
-                                .bg(sidebar_bg)
+                                .bg(table_head_bg)
                                 .border_b_1()
                                 .border_color(border_col)
                                 .items_center()
                                 .gap_2()
                                 .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(muted)
                                 .child(div().flex_1().child("Peer"))
-                                .child(div().w(px(116.0)).child("Client"))
-                                .child(div().w(px(76.0)).child("State"))
-                                .child(div().w(px(80.0)).text_right().child("Down"))
-                                .child(div().w(px(74.0)).text_right().child("Up"))
-                                .child(div().w(px(76.0)).text_right().child("Downloaded"))
-                                .child(div().w(px(62.0)).text_right().child("Conns / Err")),
+                                .child(div().w(px(120.0)).flex_shrink_0().child("Client"))
+                                .child(div().w(px(80.0)).flex_shrink_0().child("State"))
+                                .child(div().w(px(84.0)).flex_shrink_0().text_right().child("Down"))
+                                .child(div().w(px(78.0)).flex_shrink_0().text_right().child("Up"))
+                                .child(div().w(px(80.0)).flex_shrink_0().text_right().child("Downloaded"))
+                                .child(div().w(px(66.0)).flex_shrink_0().text_right().child("Conns / Err")),
                         )
                         .child(
                             div()
@@ -2169,17 +2459,15 @@ impl MainWindow {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scrollbar()
-                                .px_4()
-                                .py_1()
                                 .child(
                                     v_flex()
-                                        .gap_0p5()
                                         .when(empty_peers, |col| {
                                             col.child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(muted)
-                                                    .py_2()
+                                                    .px_4()
+                                                    .py_3()
                                                     .child(empty_msg),
                                             )
                                         })
@@ -2188,15 +2476,17 @@ impl MainWindow {
                         )
                         .into_any_element()
                 } else {
+                    let track_bg = if dark { hex(0x2D313A) } else { hex(0xDCE1EA) };
                     let rows: Vec<_> = snap
                         .workers
                         .iter()
-                        .map(|w| {
+                        .enumerate()
+                        .map(|(idx, w)| {
                             let seg_pct = if w.end > w.start {
                                 (((w.current.saturating_sub(w.start)) as f64
                                     / (w.end - w.start) as f64)
                                     * 100.0)
-                                    .clamp(0.0, 100.0)
+                                    .clamp(0.0, 100.0) as f32
                             } else {
                                 0.0
                             };
@@ -2213,24 +2503,36 @@ impl MainWindow {
                                 .find(|(wid, _)| *wid == w.id)
                                 .map(|(_, v)| *v)
                                 .unwrap_or(w.speed_bps);
+                            let rbg = if idx % 2 == 1 { list_even } else { list_bg };
 
                             h_flex()
-                                .px_2()
-                                .py_0p5()
+                                .h(px(26.0))
+                                .px_4()
+                                .bg(rbg)
+                                .border_b_1()
+                                .border_color(row_border)
+                                .hover(move |h| h.bg(list_hover))
                                 .text_xs()
                                 .items_center()
                                 .gap_2()
                                 .child(
                                     h_flex()
                                         .w(px(48.0))
+                                        .flex_shrink_0()
                                         .items_center()
-                                        .gap_1()
+                                        .gap_1p5()
                                         .child(div().size(px(6.0)).rounded_full().bg(dot_color))
-                                        .child(format!("#{}", w.id)),
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(format!("#{}", w.id)),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .font_family("Consolas")
                                         .text_color(muted)
                                         .truncate()
@@ -2241,44 +2543,107 @@ impl MainWindow {
                                         )),
                                 )
                                 .child(
-                                    div()
-                                        .w(px(58.0))
-                                        .font_family("Consolas")
-                                        .text_right()
-                                        .child(format!("{seg_pct:.0}%")),
+                                    h_flex()
+                                        .w(px(116.0))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h(px(5.0))
+                                                .rounded_full()
+                                                .bg(track_bg)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(seg_pct / 100.0))
+                                                        .rounded_full()
+                                                        .bg(dot_color),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(34.0))
+                                                .font_family("Consolas")
+                                                .text_color(muted)
+                                                .text_right()
+                                                .child(format!("{seg_pct:.0}%")),
+                                        ),
                                 )
-                                .child(div().w(px(86.0)).text_color(dot_color).child(w.state.label()))
+                                .child(
+                                    h_flex()
+                                        .w(px(92.0))
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(dot_color.opacity(0.14))
+                                                .text_color(dot_color)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .truncate()
+                                                .child(w.state.label()),
+                                        ),
+                                )
                                 .child(
                                     div()
-                                        .w(px(160.0))
+                                        .w(px(164.0))
+                                        .flex_shrink_0()
                                         .font_family("Consolas")
+                                        .text_color(if w_spd > 0 { fg } else { muted })
                                         .text_right()
+                                        .truncate()
                                         .child(format_speed_dual(w_spd)),
                                 )
                         })
                         .collect();
                     let empty = rows.is_empty();
 
-                    div()
-                        .id("details-conn-scroll")
+                    v_flex()
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scrollbar()
-                        .px_4()
-                        .py_2()
                         .child(
-                            v_flex()
-                                .gap_0p5()
-                                .when(empty, |col| {
-                                    col.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .py_3()
-                                            .child("No active socket workers for this download."),
-                                    )
-                                })
-                                .children(rows),
+                            h_flex()
+                                .h(px(26.0))
+                                .px_4()
+                                .bg(table_head_bg)
+                                .border_b_1()
+                                .border_color(border_col)
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(muted)
+                                .child(div().w(px(48.0)).flex_shrink_0().child("#"))
+                                .child(div().flex_1().child("Byte Range"))
+                                .child(div().w(px(116.0)).flex_shrink_0().child("Progress"))
+                                .child(div().w(px(92.0)).flex_shrink_0().child("State"))
+                                .child(div().w(px(164.0)).flex_shrink_0().text_right().child("Speed")),
+                        )
+                        .child(
+                            div()
+                                .id("details-conn-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .child(
+                                    v_flex()
+                                        .when(empty, |col| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .px_4()
+                                                    .py_3()
+                                                    .child("No active socket workers for this download."),
+                                            )
+                                        })
+                                        .children(rows),
+                                ),
                         )
                         .into_any_element()
                 }
@@ -2556,13 +2921,13 @@ impl MainWindow {
         };
 
         v_flex()
-            .h(px(194.0))
+            .h(px(220.0))
             .bg(sidebar_bg)
             .border_t_1()
             .border_color(border_col)
             .child(
                 h_flex()
-                    .h(px(32.0))
+                    .h(px(34.0))
                     .px_3()
                     .bg(card_bg)
                     .border_b_1()
@@ -2574,22 +2939,24 @@ impl MainWindow {
                             .h_full()
                             .gap_4()
                             .items_center()
-                            .child(tab_btn(DetailsTab::General, "General".to_string()))
+                            .child(tab_btn(DetailsTab::General, "General", None))
                             .when(is_torrent, |row| {
                                 row.child(tab_btn(
                                     DetailsTab::Files,
-                                    format!("Files ({torrent_files_count})"),
+                                    "Files",
+                                    Some(torrent_files_count),
                                 ))
                             })
                             .child(tab_btn(
                                 DetailsTab::Connections,
-                                if is_torrent {
-                                    format!("Peers ({torrent_peers_count})")
+                                if is_torrent { "Peers" } else { "Connections" },
+                                Some(if is_torrent {
+                                    torrent_peers_count as usize
                                 } else {
-                                    format!("Connections ({worker_count})")
-                                },
+                                    worker_count
+                                }),
                             ))
-                            .child(tab_btn(DetailsTab::Tools, "Tools".to_string())),
+                            .child(tab_btn(DetailsTab::Tools, "Tools", None)),
                     )
                     .child(
                         h_flex()
@@ -2740,8 +3107,11 @@ impl MainWindow {
             None => "Limit: Unlimited".to_string(),
         };
 
+        let hover_bg = cx.theme().list_hover;
+        let fg = cx.theme().foreground;
+
         h_flex()
-            .h(px(24.0))
+            .h(px(26.0))
             .px_3()
             .bg(sidebar_bg)
             .border_t_1()
@@ -2754,14 +3124,19 @@ impl MainWindow {
             .child(
                 h_flex()
                     .items_center()
-                    .gap_4()
+                    .gap_2p5()
                     .when(!free_str.is_empty(), |row| {
                         row.child(div().font_family("Consolas").child(free_str))
+                            .child(div().w(px(1.0)).h(px(12.0)).bg(border_col))
                     })
                     .child(
                         div()
                             .id("sb-limit-btn")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
                             .cursor_pointer()
+                            .hover(move |h| h.bg(hover_bg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mgr = Arc::clone(&this.manager);
                                 let rt = this.rt.clone();
@@ -2772,6 +3147,7 @@ impl MainWindow {
                             }))
                             .child(limit_str),
                     )
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(border_col))
                     .when(total_upload_speed > 0, |row| {
                         row.child(
                             div()
@@ -2783,6 +3159,7 @@ impl MainWindow {
                     .child(
                         div()
                             .font_family("Consolas")
+                            .text_color(if total_speed > 0 { fg } else { muted })
                             .child(format!("↓ {}", format_speed_dual(total_speed))),
                     ),
             )
@@ -2972,7 +3349,14 @@ fn kv_row(label: &'static str, value: String, muted: Hsla) -> impl IntoElement {
         .items_center()
         .gap_2()
         .text_xs()
-        .child(div().w(px(76.0)).text_color(muted).child(label))
+        .child(
+            div()
+                .w(px(82.0))
+                .flex_shrink_0()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(muted)
+                .child(label),
+        )
         .child(
             div()
                 .flex_1()
