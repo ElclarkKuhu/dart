@@ -1,5 +1,5 @@
 use anyhow::Result;
-use dart_engine::DownloadKind;
+use dart_engine::{DownloadId, DownloadKind, DownloadManager, DownloadRequest};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -18,6 +18,7 @@ pub enum IpcCommand {
         headers: HashMap<String, String>,
         kind: DownloadKind,
     },
+    DownloadAdded(DownloadId),
     FocusWindow,
 }
 
@@ -62,7 +63,11 @@ impl IpcBridge {
     }
 }
 
-pub async fn start_ipc_server(data_dir: PathBuf, bridge: Arc<IpcBridge>) -> Result<()> {
+pub async fn start_ipc_server(
+    data_dir: PathBuf,
+    bridge: Arc<IpcBridge>,
+    manager: Arc<DownloadManager>,
+) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -88,27 +93,44 @@ pub async fn start_ipc_server(data_dir: PathBuf, bridge: Arc<IpcBridge>) -> Resu
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
+            let _ = stream.set_nodelay(true);
             let expected_token = token.clone();
             let br = Arc::clone(&bridge);
+            let mgr = Arc::clone(&manager);
             tokio::spawn(async move {
                 let (reader_half, mut writer_half) = stream.into_split();
                 let mut reader = BufReader::new(reader_half);
                 let mut line = String::new();
-                if reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
-                    return;
-                }
-                let resp = match serde_json::from_str::<Envelope>(line.trim()) {
-                    Ok(env) if env.token == expected_token => handle_payload(env.payload, &br),
-                    Ok(_) => serde_json::json!({ "ok": false, "error": "Unauthorized IPC token" }),
-                    Err(e) => {
-                        warn!("Invalid IPC message: {}", e);
-                        serde_json::json!({ "ok": false, "error": e.to_string() })
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
                     }
-                };
-                let mut out = serde_json::to_vec(&resp).unwrap_or_default();
-                out.push(b'\n');
-                let _ = writer_half.write_all(&out).await;
-                let _ = writer_half.flush().await;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let resp = match serde_json::from_str::<Envelope>(trimmed) {
+                        Ok(env) if env.token == expected_token => {
+                            handle_payload(env.payload, &br, Some(&mgr))
+                        }
+                        Ok(_) => {
+                            serde_json::json!({ "ok": false, "error": "Unauthorized IPC token" })
+                        }
+                        Err(e) => {
+                            warn!("Invalid IPC message: {}", e);
+                            serde_json::json!({ "ok": false, "error": e.to_string() })
+                        }
+                    };
+                    let mut out = serde_json::to_vec(&resp).unwrap_or_default();
+                    out.push(b'\n');
+                    if writer_half.write_all(&out).await.is_err()
+                        || writer_half.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
             });
         }
     });
@@ -143,6 +165,7 @@ pub fn send_ipc_to_running(
     let info: IpcInfoFile = serde_json::from_slice(&raw).ok()?;
     let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
@@ -161,7 +184,11 @@ pub fn send_ipc_to_running(
     serde_json::from_str(resp_line.trim()).ok()
 }
 
-fn handle_payload(payload: serde_json::Value, bridge: &IpcBridge) -> serde_json::Value {
+fn handle_payload(
+    payload: serde_json::Value,
+    bridge: &IpcBridge,
+    manager: Option<&Arc<DownloadManager>>,
+) -> serde_json::Value {
     let msg_type = payload
         .get("type")
         .and_then(|v| v.as_str())
@@ -206,6 +233,38 @@ fn handle_payload(payload: serde_json::Value, bridge: &IpcBridge) -> serde_json:
                     _ => dart_engine::detect_download_kind(url, None),
                 }
             };
+            let total_bytes = payload
+                .get("total_bytes")
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0);
+            let accept_ranges = payload.get("accept_ranges").and_then(|v| v.as_bool());
+            let etag = payload
+                .get("etag")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let last_modified = payload
+                .get("last_modified")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Some(mgr) = manager {
+                let settings = mgr.settings();
+                let mut req = DownloadRequest::new(url.to_string(), settings.default_save_dir);
+                req.filename = filename;
+                req.headers = headers;
+                req.max_connections = settings.default_max_connections;
+                req.kind = Some(kind);
+                req.known_total_bytes = total_bytes;
+                req.known_accept_ranges = accept_ranges;
+                req.known_etag = etag;
+                req.known_last_modified = last_modified;
+                let id = mgr.add_download(req);
+                bridge.push(IpcCommand::DownloadAdded(id));
+                return serde_json::json!({ "ok": true, "id": id.to_string() });
+            }
+
             bridge.push(IpcCommand::AddDownload {
                 url: url.to_string(),
                 filename,
@@ -225,7 +284,7 @@ mod tests {
     #[test]
     fn handles_ping_and_add_download_payloads() {
         let bridge = IpcBridge::new();
-        let ping_resp = handle_payload(serde_json::json!({ "type": "ping" }), &bridge);
+        let ping_resp = handle_payload(serde_json::json!({ "type": "ping" }), &bridge, None);
         assert_eq!(ping_resp["ok"], true);
 
         let add_resp = handle_payload(
@@ -236,6 +295,7 @@ mod tests {
                 "headers": { "Referer": "https://example.com" }
             }),
             &bridge,
+            None,
         );
         assert_eq!(add_resp["ok"], true);
 
@@ -262,6 +322,7 @@ mod tests {
                 "headers": {}
             }),
             &bridge,
+            None,
         );
         assert_eq!(magnet_resp["ok"], true);
 
@@ -274,6 +335,7 @@ mod tests {
                 "kind": "Torrent"
             }),
             &bridge,
+            None,
         );
         assert_eq!(torrent_url_resp["ok"], true);
 
@@ -283,6 +345,7 @@ mod tests {
                 "url": "C:\\Users\\test\\ubuntu.torrent"
             }),
             &bridge,
+            None,
         );
         assert_eq!(local_resp["ok"], true);
 

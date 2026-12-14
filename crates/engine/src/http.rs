@@ -498,6 +498,60 @@ pub async fn probe_url(url: &str, custom_headers: &HashMap<String, String>) -> R
     Ok(probed.result)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedHttpHint {
+    pub total_bytes: u64,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+pub(crate) fn synthesize_captured_probe(
+    url: &str,
+    custom_headers: &HashMap<String, String>,
+    filename_override: Option<&str>,
+    hint: &CapturedHttpHint,
+) -> DownloadProbe {
+    let effective_user_agent =
+        custom_user_agent(custom_headers).unwrap_or_else(|| BROWSER_UA.to_string());
+    let filename = filename_override
+        .filter(|s| !s.trim().is_empty())
+        .map(sanitize_filename)
+        .unwrap_or_else(|| infer_filename_from_url(url));
+    let is_proxied = get_http_config()
+        .proxy_url
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    let dns_task = if !is_proxied {
+        let final_url = url.to_string();
+        Some(tokio::spawn(async move {
+            resolve_interleaved_addrs(&final_url).await
+        }))
+    } else {
+        None
+    };
+
+    DownloadProbe {
+        result: ProbeResult {
+            final_url: url.to_string(),
+            total_size: Some(hint.total_bytes),
+            supports_range: true,
+            filename,
+            etag: hint.etag.clone(),
+            last_modified: hint.last_modified.clone(),
+            content_type: None,
+            http1_supported: true,
+            effective_user_agent,
+            resolved_addrs: Vec::new(),
+            server_info: None,
+        },
+        warm_client: None,
+        initial_response: None,
+        initial_range_end: None,
+        rtt_task: None,
+        dns_task,
+    }
+}
+
 pub(crate) async fn probe_url_for_download(
     url: &str,
     custom_headers: &HashMap<String, String>,

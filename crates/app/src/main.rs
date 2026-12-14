@@ -117,11 +117,11 @@ fn main() {
         )
         .init();
 
-    match platform::ensure_native_host_registered() {
+    std::thread::spawn(|| match platform::ensure_native_host_registered() {
         Ok(true) => tracing::info!("Auto-registered browser Native Messaging host"),
         Ok(false) => {}
         Err(err) => tracing::warn!("Could not auto-register Native Messaging host: {}", err),
-    }
+    });
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -147,7 +147,8 @@ fn main() {
     let ipc_data_dir = manager.data_dir().clone();
     {
         let bridge = Arc::clone(&ipc_bridge);
-        if let Err(err) = rt.block_on(ipc::start_ipc_server(ipc_data_dir.clone(), bridge)) {
+        let mgr = Arc::clone(&manager);
+        if let Err(err) = rt.block_on(ipc::start_ipc_server(ipc_data_dir.clone(), bridge, mgr)) {
             tracing::error!("Failed to start IPC server: {}", err);
         }
     }
