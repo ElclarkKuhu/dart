@@ -1,4 +1,4 @@
-# Dart — Download Manager
+# Dart - Download Manager
 
 Dart is a high-speed native Windows download manager built in **Rust** with a GPU-accelerated **GPUI (`gpui-kit`)** desktop UI and a **Manifest V3 Chromium extension**.
 
