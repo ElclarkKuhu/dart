@@ -5,7 +5,7 @@ use crate::platform::{
 use crate::ui::canvas_widgets::dart_brand_mark;
 use crate::ui::format::format_bytes;
 use crate::ui::icons::{
-    ICON_ACTIVITY, ICON_CHECK, ICON_DOWNLOAD, ICON_EXTERNAL_LINK, ICON_FOLDER_OPEN, ICON_GAUGE,
+    ICON_CHECK, ICON_COPY, ICON_DOWNLOAD, ICON_EXTERNAL_LINK, ICON_FOLDER_OPEN, ICON_GAUGE,
     ICON_GLOBE, ICON_HARD_DRIVE, ICON_ROTATE_CW, ICON_SLIDERS, btn_icon, ui_icon,
 };
 use crate::ui::theme::{apply_native_theme, hex};
@@ -53,7 +53,7 @@ impl SettingsSection {
         match self {
             Self::General => ICON_SLIDERS,
             Self::Engine => ICON_GAUGE,
-            Self::Torrents => ICON_ACTIVITY,
+            Self::Torrents => ICON_GLOBE,
             Self::Network => ICON_GLOBE,
             Self::System => ICON_HARD_DRIVE,
             Self::Updates => ICON_ROTATE_CW,
@@ -226,7 +226,7 @@ impl SettingsWindow {
             cx.new(|cx| InputState::new(window, cx).default_value(s.connect_timeout_secs.to_string()));
         let ext_id_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Optional extra Extension ID (blank = default Dart extension)")
+                .placeholder("Additional Extension ID (optional)")
         });
         let (torrent_seeding_mode, init_ratio) = SeedingMode::from_policy(s.torrent_seeding_policy);
         let torrent_dl_limit_input = cx.new(|cx| {
@@ -710,12 +710,13 @@ impl Render for SettingsWindow {
                                 Button::new("set-reset-def")
                                     .ghost()
                                     .small()
-                                    .label("Reset Defaults")
+                                    .label("Reset All Defaults")
+                                    .tooltip("Restore default settings across all sections")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let def = EngineSettings::default();
                                         this.load_from(&def, window, cx);
                                         this.note =
-                                            Some("Defaults loaded — click Save or Apply.".into());
+                                            Some("Defaults loaded — click Save to apply.".into());
                                         cx.notify();
                                     })),
                             )
@@ -735,15 +736,6 @@ impl Render for SettingsWindow {
                                         *settings_slot().lock() = None;
                                         window.remove_window();
                                     }),
-                            )
-                            .child(
-                                Button::new("set-apply-btn")
-                                    .secondary()
-                                    .small()
-                                    .label("Apply")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.apply_and_save(false, window, cx);
-                                    })),
                             )
                             .child(
                                 Button::new("set-save-btn")
@@ -779,137 +771,149 @@ impl SettingsWindow {
                         .bg(card_bg)
                         .border_1()
                         .border_color(border_col)
-                        .gap_1p5()
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Default Save Folder"))
+                        .gap_2p5()
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Default Save Folder"))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(div().flex_1().child(Input::new(&self.dir_input).small()))
+                                        .child(
+                                            Button::new("set-browse-dir")
+                                                .secondary()
+                                                .small()
+                                                .icon(btn_icon(ICON_FOLDER_OPEN))
+                                                .label("Browse...")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if let Some(folder) =
+                                                        rfd::FileDialog::new().pick_folder()
+                                                    {
+                                                        this.dir_input.update(cx, |st, cx| {
+                                                            st.set_value(
+                                                                folder.to_string_lossy().to_string(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(div().h(px(1.0)).bg(border_col))
                         .child(
                             h_flex()
-                                .gap_2()
-                                .child(div().flex_1().child(Input::new(&self.dir_input).small()))
+                                .justify_between()
+                                .items_center()
+                                .gap_3()
                                 .child(
-                                    Button::new("set-browse-dir")
-                                        .secondary()
-                                        .small()
-                                        .icon(btn_icon(ICON_FOLDER_OPEN))
-                                        .label("Browse...")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if let Some(folder) =
-                                                rfd::FileDialog::new().pick_folder()
-                                            {
-                                                this.dir_input.update(cx, |st, cx| {
-                                                    st.set_value(
-                                                        folder.to_string_lossy().to_string(),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            }
-                                        })),
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Appearance"))
+                                        .child(div().text_xs().text_color(muted).child("Choose a dark or light interface theme")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("theme-dark-btn")
+                                                .xsmall()
+                                                .with_variant(if self.dark_mode {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                })
+                                                .label("Dark")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dark_mode = true;
+                                                    apply_native_theme(true, cx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("theme-light-btn")
+                                                .xsmall()
+                                                .with_variant(if !self.dark_mode {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                })
+                                                .label("Light")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dark_mode = false;
+                                                    apply_native_theme(false, cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         ),
                 )
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .px_3()
-                        .py_2p5()
+                    v_flex()
+                        .p_3()
                         .rounded_md()
                         .bg(card_bg)
                         .border_1()
                         .border_color(border_col)
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Appearance"))
-                                .child(div().text_xs().text_color(muted).child("Switch between Windows dark and light surfaces")),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("theme-dark-btn")
-                                        .xsmall()
-                                        .with_variant(if self.dark_mode {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Secondary
-                                        })
-                                        .label("Dark")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dark_mode = true;
-                                            apply_native_theme(true, cx);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("theme-light-btn")
-                                        .xsmall()
-                                        .with_variant(if !self.dark_mode {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Secondary
-                                        })
-                                        .label("Light")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dark_mode = false;
-                                            apply_native_theme(false, cx);
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
+                        .gap_2p5()
+                        .child(setting_switch_item(
+                            "sw-auto-open",
+                            "Open progress window when a download starts",
+                            "Automatically opens the pop-out transfer window",
+                            self.auto_open,
+                            muted,
+                            cx.listener(|this, checked: &bool, _, cx| {
+                                this.auto_open = *checked;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div().h(px(1.0)).bg(border_col))
+                        .child(setting_switch_item(
+                            "sw-auto-close",
+                            "Close progress window when finished",
+                            "Automatically dismisses the pop-out window on completion",
+                            self.auto_close,
+                            muted,
+                            cx.listener(|this, checked: &bool, _, cx| {
+                                this.auto_close = *checked;
+                                cx.notify();
+                            }),
+                        )),
                 )
-                .child(setting_switch_row(
-                    "sw-auto-open",
-                    "Open progress window when a download starts",
-                    "Automatically opens the pop-out transfer window",
-                    self.auto_open,
-                    card_bg,
-                    border_col,
-                    muted,
-                    cx.listener(|this, checked: &bool, _, cx| {
-                        this.auto_open = *checked;
-                        cx.notify();
-                    }),
-                ))
-                .child(setting_switch_row(
-                    "sw-auto-close",
-                    "Close progress window when finished",
-                    "Automatically dismisses the pop-out window on completion",
-                    self.auto_close,
-                    card_bg,
-                    border_col,
-                    muted,
-                    cx.listener(|this, checked: &bool, _, cx| {
-                        this.auto_close = *checked;
-                        cx.notify();
-                    }),
-                ))
-                .child(setting_switch_row(
-                    "sw-overwrite",
-                    "Overwrite existing files",
-                    "Replace destination file instead of creating filename (1), (2), ...",
-                    self.overwrite,
-                    card_bg,
-                    border_col,
-                    muted,
-                    cx.listener(|this, checked: &bool, _, cx| {
-                        this.overwrite = *checked;
-                        cx.notify();
-                    }),
-                ))
-                .child(setting_switch_row(
-                    "sw-confirm-del",
-                    "Confirm before deleting file from disk",
-                    "Show a confirmation alert before permanently deleting files from disk",
-                    self.confirm_delete,
-                    card_bg,
-                    border_col,
-                    muted,
-                    cx.listener(|this, checked: &bool, _, cx| {
-                        this.confirm_delete = *checked;
-                        cx.notify();
-                    }),
-                ))
+                .child(
+                    v_flex()
+                        .p_3()
+                        .rounded_md()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .gap_2p5()
+                        .child(setting_switch_item(
+                            "sw-overwrite",
+                            "Overwrite existing files",
+                            "Replace destination file instead of creating filename (1), (2), ...",
+                            self.overwrite,
+                            muted,
+                            cx.listener(|this, checked: &bool, _, cx| {
+                                this.overwrite = *checked;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div().h(px(1.0)).bg(border_col))
+                        .child(setting_switch_item(
+                            "sw-confirm-del",
+                            "Confirm before deleting file from disk",
+                            "Show a confirmation alert before permanently deleting files from disk",
+                            self.confirm_delete,
+                            muted,
+                            cx.listener(|this, checked: &bool, _, cx| {
+                                this.confirm_delete = *checked;
+                                cx.notify();
+                            }),
+                        )),
+                )
                 .into_any_element(),
 
             SettingsSection::Engine => {
@@ -1046,54 +1050,59 @@ impl SettingsWindow {
                                         h_flex()
                                             .justify_between()
                                             .items_center()
-                                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Global Speed Limit (KB/s, 0 = Unlimited)"))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_family("Consolas")
-                                                    .text_color(muted)
-                                                    .child(if cap_cur == 0 || cap_cur == u64::MAX {
-                                                        "Unlimited".to_string()
-                                                    } else {
-                                                        format!("{}/s", format_bytes(cap_cur * 1024))
-                                                    }),
-                                            ),
+                                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).child("Global Speed Limit"))
+                                            .when(cap_cur > 0 && cap_cur != u64::MAX, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family("Consolas")
+                                                        .text_color(muted)
+                                                        .child(format!("{}/s", format_bytes(cap_cur * 1024))),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         h_flex()
                                             .gap_1()
                                             .items_center()
                                             .children(cap_presets)
-                                            .child(div().flex_1().child(Input::new(&self.global_limit_input).xsmall())),
+                                            .child(div().flex_1().child(Input::new(&self.global_limit_input).xsmall()))
+                                            .child(div().text_xs().text_color(muted).child("KB/s")),
                                     ),
                             ),
                     )
-                    .child(setting_switch_row(
-                        "sw-dual-stack",
-                        "Dual-stack IPv4 + IPv6 connection spreading",
-                        "Distribute workers across resolved IPv6 and IPv4 addresses when available",
-                        self.dual_stack,
-                        card_bg,
-                        border_col,
-                        muted,
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.dual_stack = *checked;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(setting_switch_row(
-                        "sw-auto-verify",
-                        "Auto-verify checksums on completion",
-                        "Automatically check MD5/SHA-256 when an expected hash was provided",
-                        self.auto_verify,
-                        card_bg,
-                        border_col,
-                        muted,
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.auto_verify = *checked;
-                            cx.notify();
-                        }),
-                    ))
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2p5()
+                            .child(setting_switch_item(
+                                "sw-dual-stack",
+                                "Dual-stack IPv4 + IPv6 connection spreading",
+                                "Distribute workers across resolved IPv6 and IPv4 addresses when available",
+                                self.dual_stack,
+                                muted,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    this.dual_stack = *checked;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(setting_switch_item(
+                                "sw-auto-verify",
+                                "Auto-verify checksums on completion",
+                                "Automatically check MD5/SHA-256 when an expected hash was provided",
+                                self.auto_verify,
+                                muted,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    this.auto_verify = *checked;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
                     .into_any_element()
             }
 
@@ -1343,19 +1352,17 @@ impl SettingsWindow {
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Upload Speed Limit (KB/s, 0 = Unlimited)"),
+                                                    .child("Upload Speed Limit"),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_family("Consolas")
-                                                    .text_color(muted)
-                                                    .child(if ul_cur == 0 || ul_cur == u64::MAX {
-                                                        "Unlimited".to_string()
-                                                    } else {
-                                                        format!("{}/s", format_bytes(ul_cur * 1024))
-                                                    }),
-                                            ),
+                                            .when(ul_cur > 0 && ul_cur != u64::MAX, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family("Consolas")
+                                                        .text_color(muted)
+                                                        .child(format!("{}/s", format_bytes(ul_cur * 1024))),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         h_flex()
@@ -1365,9 +1372,10 @@ impl SettingsWindow {
                                             .children(ul_presets)
                                             .child(
                                                 div()
-                                                    .w(px(78.0))
+                                                    .w(px(68.0))
                                                     .child(Input::new(&self.torrent_ul_limit_input).xsmall()),
-                                            ),
+                                            )
+                                            .child(div().text_xs().text_color(muted).child("KB/s")),
                                     ),
                             )
                             .child(div().h(px(1.0)).bg(border_col))
@@ -1382,19 +1390,17 @@ impl SettingsWindow {
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Download Speed Limit (KB/s, 0 = Unlimited)"),
+                                                    .child("Download Speed Limit"),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_family("Consolas")
-                                                    .text_color(muted)
-                                                    .child(if dl_cur == 0 || dl_cur == u64::MAX {
-                                                        "Unlimited".to_string()
-                                                    } else {
-                                                        format!("{}/s", format_bytes(dl_cur * 1024))
-                                                    }),
-                                            ),
+                                            .when(dl_cur > 0 && dl_cur != u64::MAX, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family("Consolas")
+                                                        .text_color(muted)
+                                                        .child(format!("{}/s", format_bytes(dl_cur * 1024))),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         h_flex()
@@ -1404,9 +1410,10 @@ impl SettingsWindow {
                                             .children(dl_presets)
                                             .child(
                                                 div()
-                                                    .w(px(78.0))
+                                                    .w(px(68.0))
                                                     .child(Input::new(&self.torrent_dl_limit_input).xsmall()),
-                                            ),
+                                            )
+                                            .child(div().text_xs().text_color(muted).child("KB/s")),
                                     ),
                             ),
                     )
@@ -1429,20 +1436,7 @@ impl SettingsWindow {
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("Disk Write Cache (MiB, 0 = Off)"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_family("Consolas")
-                                                    .text_color(muted)
-                                                    .child(if cache_cur == 0 {
-                                                        "Off (Direct)".to_string()
-                                                    } else if cache_cur == u32::MAX {
-                                                        "—".to_string()
-                                                    } else {
-                                                        format!("{cache_cur} MB")
-                                                    }),
+                                                    .child("Disk Write Cache"),
                                             ),
                                     )
                                     .child(
@@ -1453,15 +1447,16 @@ impl SettingsWindow {
                                             .children(cache_presets)
                                             .child(
                                                 div()
-                                                    .w(px(72.0))
+                                                    .w(px(68.0))
                                                     .child(Input::new(&self.torrent_write_cache_input).xsmall()),
-                                            ),
+                                            )
+                                            .child(div().text_xs().text_color(muted).child("MB")),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(muted)
-                                            .child("Coalesces small 16 KiB torrent blocks in RAM before sequential disk flushes to prevent HDD write stalls."),
+                                            .child("Buffers small torrent blocks in RAM before writing to disk to reduce drive wear and stalls."),
                                     ),
                             )
                             .child(div().h(px(1.0)).bg(border_col))
@@ -1499,45 +1494,50 @@ impl SettingsWindow {
                                     ),
                             ),
                     )
-                    .child(setting_switch_row(
-                        "sw-tor-dht",
-                        "Enable DHT (Distributed Hash Table)",
-                        "Discover peers for magnet links and trackerless torrents without a central tracker",
-                        self.torrent_enable_dht,
-                        card_bg,
-                        border_col,
-                        muted,
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.torrent_enable_dht = *checked;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(setting_switch_row(
-                        "sw-tor-utp",
-                        "Enable uTP (Micro Transport Protocol)",
-                        "Use UDP-based congestion-friendly peer connections alongside TCP",
-                        self.torrent_enable_utp,
-                        card_bg,
-                        border_col,
-                        muted,
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.torrent_enable_utp = *checked;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(setting_switch_row(
-                        "sw-tor-upnp",
-                        "Enable UPnP Port Forwarding",
-                        "Automatically map the incoming listen port on your router for better peer connectivity",
-                        self.torrent_enable_upnp,
-                        card_bg,
-                        border_col,
-                        muted,
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.torrent_enable_upnp = *checked;
-                            cx.notify();
-                        }),
-                    ))
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2p5()
+                            .child(setting_switch_item(
+                                "sw-tor-dht",
+                                "Enable DHT (Distributed Hash Table)",
+                                "Discover peers for magnet links and trackerless torrents without a central tracker",
+                                self.torrent_enable_dht,
+                                muted,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    this.torrent_enable_dht = *checked;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(setting_switch_item(
+                                "sw-tor-utp",
+                                "Enable uTP (Micro Transport Protocol)",
+                                "Use UDP-based congestion-friendly peer connections alongside TCP",
+                                self.torrent_enable_utp,
+                                muted,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    this.torrent_enable_utp = *checked;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(setting_switch_item(
+                                "sw-tor-upnp",
+                                "Enable UPnP Port Forwarding",
+                                "Automatically map the incoming listen port on your router for better peer connectivity",
+                                self.torrent_enable_upnp,
+                                muted,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    this.torrent_enable_upnp = *checked;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
                     .child(
                         v_flex()
                             .p_3()
@@ -1678,32 +1678,6 @@ impl SettingsWindow {
             SettingsSection::System => v_flex()
                 .gap_3()
                 .child(section_heading("System & Browser", muted))
-                .child(setting_switch_row(
-                    "sw-startup",
-                    "Start Dart with Windows",
-                    "Launch minimized-ready on Windows sign-in via HKCU Run key",
-                    self.auto_start,
-                    card_bg,
-                    border_col,
-                    muted,
-                    cx.listener(|this, checked: &bool, _, cx| {
-                        this.auto_start = *checked;
-                        cx.notify();
-                    }),
-                ))
-                .child(setting_switch_row(
-                    "sw-tray",
-                    "Keep running in system tray",
-                    "Stay active in the notification area for Chrome/Edge/Brave captures",
-                    self.minimize_tray,
-                    card_bg,
-                    border_col,
-                    muted,
-                    cx.listener(|this, checked: &bool, _, cx| {
-                        this.minimize_tray = *checked;
-                        cx.notify();
-                    }),
-                ))
                 .child(
                     v_flex()
                         .p_3()
@@ -1711,83 +1685,181 @@ impl SettingsWindow {
                         .bg(card_bg)
                         .border_1()
                         .border_color(border_col)
-                        .gap_2()
+                        .gap_2p5()
+                        .child(setting_switch_item(
+                            "sw-startup",
+                            "Start Dart with Windows",
+                            "Start quietly in the system tray when you sign in to Windows",
+                            self.auto_start,
+                            muted,
+                            cx.listener(|this, checked: &bool, _, cx| {
+                                this.auto_start = *checked;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div().h(px(1.0)).bg(border_col))
+                        .child(setting_switch_item(
+                            "sw-tray",
+                            "Keep running in system tray",
+                            "Stay active in the notification area for Chrome, Edge, and Brave captures",
+                            self.minimize_tray,
+                            muted,
+                            cx.listener(|this, checked: &bool, _, cx| {
+                                this.minimize_tray = *checked;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .p_3()
+                        .rounded_md()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .gap_2p5()
                         .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Browser Native Host"),
+                                        )
+                                        .child(status_badge(
+                                            if self.native_host_ok {
+                                                "Registered"
+                                            } else {
+                                                "Not Registered"
+                                            },
+                                            self.native_host_ok,
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Browser Native Messaging & Stream Tools"),
+                                        .text_color(muted)
+                                        .child("Auto-paired on startup. Load the extension folder in Chrome, Edge, or Brave — no Extension ID needed."),
                                 )
                                 .child(
                                     h_flex()
-                                        .gap_1p5()
-                                        .child(status_badge(
-                                            if self.native_host_ok {
-                                                "Host Registered"
-                                            } else {
-                                                "Host Not Registered"
-                                            },
-                                            self.native_host_ok,
-                                        ))
+                                        .gap_2()
+                                        .child(div().flex_1().child(Input::new(&self.ext_id_input).small()))
+                                        .child(
+                                            Button::new("set-reg-host")
+                                                .secondary()
+                                                .small()
+                                                .label(if self.native_host_ok {
+                                                    "Re-register Host"
+                                                } else {
+                                                    "Register Native Host"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let ext_id = this
+                                                        .ext_id_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    let extra = (!ext_id.is_empty()).then_some(ext_id.as_str());
+                                                    match register_native_host(extra) {
+                                                        Ok(path) => {
+                                                            this.native_host_ok = is_native_host_registered();
+                                                            this.note = Some(format!(
+                                                                "Registered: {}",
+                                                                path.display()
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            this.note = Some(format!(
+                                                                "Registration failed: {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(div().h(px(1.0)).bg(border_col))
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("FFmpeg (Stream Muxing)"),
+                                        )
                                         .child(status_badge(
                                             if self.ffmpeg_ok {
-                                                "FFmpeg Ready"
+                                                "Ready"
                                             } else {
-                                                "FFmpeg Missing"
+                                                "Not Found"
                                             },
                                             self.ffmpeg_ok,
                                         )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("Auto-paired on startup. Load the extension folder in Chrome, Edge, or Brave — no Extension ID needed."),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().flex_1().child(Input::new(&self.ext_id_input).small()))
+                                )
                                 .child(
-                                    Button::new("set-reg-host")
-                                        .secondary()
-                                        .small()
-                                        .label(if self.native_host_ok {
-                                            "Re-register Host"
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(if self.ffmpeg_ok {
+                                            "Detected on PATH for HLS and DASH stream remuxing."
                                         } else {
-                                            "Register Native Host"
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let ext_id = this
-                                                .ext_id_input
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_string();
-                                            let extra = (!ext_id.is_empty()).then_some(ext_id.as_str());
-                                            match register_native_host(extra) {
-                                                Ok(path) => {
-                                                    this.native_host_ok = is_native_host_registered();
-                                                    this.note = Some(format!(
-                                                        "Registered: {}",
-                                                        path.display()
-                                                    ));
-                                                }
-                                                Err(e) => {
-                                                    this.note = Some(format!(
-                                                        "Registration failed: {e}"
-                                                    ));
-                                                }
-                                            }
-                                            cx.notify();
-                                        })),
-                                ),
+                                            "Required to remux HLS/DASH streams into MP4. Install via winget or add ffmpeg.exe to PATH."
+                                        }),
+                                )
+                                .when(!self.ffmpeg_ok, |col| {
+                                    col.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new("set-copy-ffmpeg")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .icon(btn_icon(ICON_COPY))
+                                                    .label("Copy winget Command")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                                            "winget install Gyan.FFmpeg".to_string(),
+                                                        ));
+                                                        this.note = Some(
+                                                            "Copied "winget install Gyan.FFmpeg" to clipboard.".into(),
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("set-recheck-ffmpeg")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(btn_icon(ICON_ROTATE_CW))
+                                                    .label("Re-check")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_system_status();
+                                                        this.note = Some(if this.ffmpeg_ok {
+                                                            "FFmpeg detected.".into()
+                                                        } else {
+                                                            "FFmpeg still not found on PATH.".into()
+                                                        });
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                }),
                         )
+                        .child(div().h(px(1.0)).bg(border_col))
                         .child(
                             h_flex()
                                 .justify_between()
@@ -1865,25 +1937,15 @@ impl SettingsWindow {
                                 .child("Contacting GitHub Releases..."),
                         )
                         .into_any_element(),
-                    UiUpdateStatus::UpToDate { current, channel } => v_flex()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(status_badge("Up to date", true))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(format!("Dart {current} ({})", channel.label())),
-                                ),
-                        )
+                    UiUpdateStatus::UpToDate { channel, .. } => h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(status_badge("Up to date", true))
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("You are running the latest build on this channel."),
+                                .child(format!("Running the latest {} build.", channel.label())),
                         )
                         .into_any_element(),
                     UiUpdateStatus::Available(info) => {
@@ -2007,11 +2069,12 @@ impl SettingsWindow {
                             .bg(card_bg)
                             .border_1()
                             .border_color(border_col)
-                            .gap_2()
+                            .gap_2p5()
                             .child(
                                 h_flex()
                                     .justify_between()
                                     .items_center()
+                                    .gap_3()
                                     .child(
                                         h_flex()
                                             .items_center()
@@ -2027,103 +2090,21 @@ impl SettingsWindow {
                                                             .child("Dart Download Manager"),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(muted)
-                                                            .child(format!("Installed Version: {current_ver}")),
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_family("Consolas")
+                                                                    .text_color(muted)
+                                                                    .child(current_ver),
+                                                            )
+                                                            .when(!writable, |r| {
+                                                                r.child(status_badge("Read-Only Folder", false))
+                                                            }),
                                                     ),
                                             ),
-                                    )
-                                    .child(status_badge(
-                                        if writable {
-                                            "Self-Update Ready"
-                                        } else {
-                                            "Read-Only Folder"
-                                        },
-                                        writable,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(format!("Install: {install_path_label}")),
-                            ),
-                    )
-                    .child(setting_switch_row(
-                        "sw-auto-update",
-                        "Automatically check for updates on startup",
-                        "Checks GitHub Releases in the background and shows a banner when a new build is ready",
-                        self.auto_check_updates,
-                        card_bg,
-                        border_col,
-                        muted,
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            this.auto_check_updates = *checked;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(
-                        v_flex()
-                            .p_3()
-                            .rounded_md()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border_col)
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Update Channel"),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .children([UpdateChannel::Stable, UpdateChannel::Dev].into_iter().map(|ch| {
-                                        let active = self.update_channel == ch;
-                                        Button::new(SharedString::from(format!("upd-ch-{:?}", ch)))
-                                            .with_variant(if active {
-                                                ButtonVariant::Primary
-                                            } else {
-                                                ButtonVariant::Secondary
-                                            })
-                                            .small()
-                                            .label(ch.label())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.update_channel = ch;
-                                                cx.notify();
-                                            }))
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(match self.update_channel {
-                                        UpdateChannel::Stable => "Tracks tagged versioned releases (v*) with SHA-256 verification.",
-                                        UpdateChannel::Dev => "Tracks rolling dev-latest builds from every push to the dev branch.",
-                                    }),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .p_3()
-                            .rounded_md()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border_col)
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Update Status"),
                                     )
                                     .child(
                                         Button::new("set-upd-check")
@@ -2146,7 +2127,74 @@ impl SettingsWindow {
                                             })),
                                     ),
                             )
-                            .child(status_card),
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(status_card)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(format!("Install: {install_path_label}")),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3()
+                            .rounded_md()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .gap_2p5()
+                            .child(setting_switch_item(
+                                "sw-auto-update",
+                                "Automatically check for updates on startup",
+                                "Checks GitHub Releases in the background and shows a banner when a new build is ready",
+                                self.auto_check_updates,
+                                muted,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    this.auto_check_updates = *checked;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Update Channel"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .children([UpdateChannel::Stable, UpdateChannel::Dev].into_iter().map(|ch| {
+                                                let active = self.update_channel == ch;
+                                                Button::new(SharedString::from(format!("upd-ch-{:?}", ch)))
+                                                    .with_variant(if active {
+                                                        ButtonVariant::Primary
+                                                    } else {
+                                                        ButtonVariant::Secondary
+                                                    })
+                                                    .small()
+                                                    .label(ch.label())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.update_channel = ch;
+                                                        cx.notify();
+                                                    }))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(match self.update_channel {
+                                                UpdateChannel::Stable => "Tracks tagged versioned releases (v*) with SHA-256 verification.",
+                                                UpdateChannel::Dev => "Tracks rolling dev-latest builds from every push to the dev branch.",
+                                            }),
+                                    ),
+                            ),
                     )
                     .into_any_element()
             }
@@ -2162,14 +2210,11 @@ fn section_heading(title: &'static str, _muted: Hsla) -> impl IntoElement {
         .child(title)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn setting_switch_row(
+fn setting_switch_item(
     id: &'static str,
     title: &'static str,
     desc: &'static str,
     checked: bool,
-    bg: Hsla,
-    border_col: Hsla,
     muted: Hsla,
     on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -2177,12 +2222,6 @@ fn setting_switch_row(
         .justify_between()
         .items_center()
         .gap_3()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(bg)
-        .border_1()
-        .border_color(border_col)
         .child(
             v_flex()
                 .flex_1()
