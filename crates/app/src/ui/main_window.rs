@@ -653,7 +653,9 @@ impl Render for MainWindow {
                 .update(cx, |st, cx| st.set_value(limit_str, window, cx));
         }
 
+        let viewport_w = window.viewport_size().width.as_f32();
         let command_bar = self.render_command_bar(
+            viewport_w,
             sidebar_bg,
             border_col,
             muted,
@@ -836,6 +838,7 @@ impl MainWindow {
     #[allow(clippy::too_many_arguments)]
     fn render_command_bar(
         &self,
+        viewport_w: f32,
         sidebar_bg: Hsla,
         border_col: Hsla,
         muted: Hsla,
@@ -846,7 +849,19 @@ impl MainWindow {
         has_search: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let compact_actions = viewport_w > 0.0 && viewport_w < 1100.0;
+        let compact_settings = viewport_w > 0.0 && viewport_w < 820.0;
+        let search_w = if viewport_w <= 0.0 || viewport_w >= 1180.0 {
+            220.0
+        } else if viewport_w >= 960.0 {
+            180.0
+        } else {
+            148.0
+        };
+
         h_flex()
+            .w_full()
+            .min_w_0()
             .h(px(46.0))
             .px_3()
             .bg(sidebar_bg)
@@ -857,8 +872,9 @@ impl MainWindow {
             .gap_2()
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .items_center()
-                    .gap_1p5()
+                    .gap_1()
                     .child(
                         Button::new("cmd-add-url")
                             .primary()
@@ -878,7 +894,8 @@ impl MainWindow {
                             .small()
                             .disabled(!selected_can_resume)
                             .icon(btn_icon(ICON_PLAY))
-                            .label("Resume")
+                            .when(!compact_actions, |b| b.label("Resume"))
+                            .tooltip("Resume Selected")
                             .on_click(cx.listener(|this, _, _, _| {
                                 if let Some(id) = this.selected_id {
                                     this.manager.start_or_resume(id);
@@ -891,7 +908,8 @@ impl MainWindow {
                             .small()
                             .disabled(!selected_can_pause)
                             .icon(btn_icon(ICON_PAUSE))
-                            .label("Pause")
+                            .when(!compact_actions, |b| b.label("Pause"))
+                            .tooltip("Pause Selected")
                             .on_click(cx.listener(|this, _, _, _| {
                                 if let Some(id) = this.selected_id {
                                     this.manager.pause(id);
@@ -904,7 +922,8 @@ impl MainWindow {
                             .small()
                             .disabled(!has_selected)
                             .icon(btn_icon(ICON_DELETE))
-                            .label("Remove")
+                            .when(!compact_actions, |b| b.label("Remove"))
+                            .tooltip("Remove Selected")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(id) = this.selected_id {
                                     this.manager.remove(id, false);
@@ -920,7 +939,8 @@ impl MainWindow {
                             .ghost()
                             .small()
                             .icon(btn_icon(ICON_PLAY))
-                            .label("Resume All")
+                            .when(!compact_actions, |b| b.label("Resume All"))
+                            .tooltip("Resume All")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.manager.resume_all();
                             })),
@@ -930,7 +950,8 @@ impl MainWindow {
                             .ghost()
                             .small()
                             .icon(btn_icon(ICON_PAUSE))
-                            .label("Pause All")
+                            .when(!compact_actions, |b| b.label("Pause All"))
+                            .tooltip("Pause All")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.manager.pause_all();
                             })),
@@ -941,7 +962,8 @@ impl MainWindow {
                             .small()
                             .disabled(!any_completed)
                             .icon(btn_icon(ICON_CHECK_CHECK))
-                            .label("Clear Done")
+                            .when(!compact_actions, |b| b.label("Clear Done"))
+                            .tooltip("Clear Completed")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.manager.clear_completed();
                                 this.snapshots = this.manager.list_snapshots();
@@ -957,15 +979,17 @@ impl MainWindow {
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap_1p5()
                     .child(
                         h_flex()
-                            .w(px(236.0))
+                            .w(px(search_w))
+                            .min_w(px(120.0))
                             .items_center()
                             .gap_1p5()
                             .child(ui_icon(ICON_SEARCH, 13.0, muted))
-                            .child(div().flex_1().child(Input::new(&self.search_input).xsmall()))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.search_input).xsmall()))
                             .when(has_search, |row| {
                                 row.child(
                                     Button::new("cmd-clear-search")
@@ -1005,7 +1029,8 @@ impl MainWindow {
                             .secondary()
                             .small()
                             .icon(btn_icon(ICON_SETTINGS))
-                            .label("Settings")
+                            .when(!compact_settings, |b| b.label("Settings"))
+                            .tooltip("Settings")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mgr = Arc::clone(&this.manager);
                                 let rt = this.rt.clone();
