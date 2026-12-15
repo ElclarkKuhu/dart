@@ -3,7 +3,7 @@ use crate::platform::{
     TaskbarProgress, TaskbarState, TrayAction, TrayController, bring_window_to_front_once,
 };
 use crate::ui::add_window::open_add_window;
-use crate::ui::canvas_widgets::{segment_map_bar, speed_sparkline};
+use crate::ui::canvas_widgets::{dart_brand_mark, segment_map_bar, speed_sparkline};
 use crate::ui::format::{
     format_bitrate, format_bytes, format_eta, format_percent, format_ratio, format_speed,
     format_speed_dual,
@@ -738,22 +738,21 @@ impl Render for MainWindow {
                                                         .items_center()
                                                         .justify_center()
                                                         .gap_2p5()
-                                                        .child(
+                                                        .child(if has_any {
                                                             div()
                                                                 .size(px(44.0))
-                                                                .rounded_full()
+                                                                .rounded(px(12.0))
                                                                 .bg(card_bg)
                                                                 .border_1()
                                                                 .border_color(border_col)
                                                                 .flex()
                                                                 .items_center()
                                                                 .justify_center()
-                                                                .child(ui_icon(
-                                                                    if has_any { ICON_SEARCH } else { ICON_INBOX },
-                                                                    20.0,
-                                                                    muted,
-                                                                )),
-                                                        )
+                                                                .child(ui_icon(ICON_SEARCH, 20.0, muted))
+                                                                .into_any_element()
+                                                        } else {
+                                                            dart_brand_mark(44.0).into_any_element()
+                                                        })
                                                         .child(
                                                             v_flex()
                                                                 .items_center()
@@ -1119,6 +1118,41 @@ impl MainWindow {
             .border_color(border_col)
             .p_2()
             .gap_0p5()
+            .child(
+                h_flex()
+                    .px_1p5()
+                    .pt_1()
+                    .pb_2()
+                    .mb_1()
+                    .border_b_1()
+                    .border_color(border_col.opacity(0.6))
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(dart_brand_mark(22.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Dart"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(border_col.opacity(0.35))
+                            .font_family("Consolas")
+                            .text_size(px(10.0))
+                            .text_color(muted)
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
             .child(
                 div()
                     .px_2()

@@ -131,27 +131,21 @@ fn build_embedded_tray_icon() -> Result<TrayIconImage> {
     const SUB: usize = 4;
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
 
-    let dart_poly: [(f32, f32); 4] = [
-        (0.58, 0.0),
-        (-0.48, -0.52),
-        (-0.22, 0.0),
-        (-0.48, 0.52),
-    ];
+    let tip = (0.60f32, 0.0f32);
+    let top_wing = (-0.46f32, -0.50f32);
+    let notch = (-0.18f32, 0.0f32);
+    let bot_wing = (-0.46f32, 0.50f32);
 
-    let point_in_poly = |x: f32, y: f32| -> bool {
-        let mut inside = false;
-        let n = dart_poly.len();
-        for i in 0..n {
-            let (x1, y1) = dart_poly[i];
-            let (x2, y2) = dart_poly[(i + 1) % n];
-            if (y1 > y) != (y2 > y) {
-                let x_inter = (x2 - x1) * (y - y1) / (y2 - y1) + x1;
-                if x < x_inter {
-                    inside = !inside;
-                }
-            }
-        }
-        inside
+    let point_in_tri = |x: f32, y: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)| -> bool {
+        let sign = |p1: (f32, f32), p2: (f32, f32), p3: (f32, f32)| {
+            (p1.0 - p3.0) * (p2.1 - p3.1) - (p2.0 - p3.0) * (p1.1 - p3.1)
+        };
+        let d1 = sign((x, y), a, b);
+        let d2 = sign((x, y), b, c);
+        let d3 = sign((x, y), c, a);
+        let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+        let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+        !(has_neg && has_pos)
     };
 
     for y in 0..SIZE {
@@ -161,27 +155,31 @@ fn build_embedded_tray_icon() -> Result<TrayIconImage> {
                 for sx in 0..SUB {
                     let u = ((x as f32 + (sx as f32 + 0.5) / SUB as f32) / SIZE as f32) * 2.0 - 1.0;
                     let v = ((y as f32 + (sy as f32 + 0.5) / SUB as f32) / SIZE as f32) * 2.0 - 1.0;
-                    let dx = u.abs() - (0.88 - 0.24);
-                    let dy = v.abs() - (0.88 - 0.24);
-                    let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 0.24;
+                    let dx = u.abs() - (0.91 - 0.38);
+                    let dy = v.abs() - (0.91 - 0.38);
+                    let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - 0.38;
                     if d <= 0.0 {
-                        let t = ((v + 0.88) / 1.76).clamp(0.0, 1.0);
-                        let mut br = 11.0 * (1.0 - t) + 19.0 * t;
-                        let mut bg = 18.0 * (1.0 - t) + 35.0 * t;
-                        let mut bb = 32.0 * (1.0 - t) + 63.0 * t;
+                        let t = ((u * 0.45 + v * 0.55 + 1.0) * 0.5).clamp(0.0, 1.0);
+                        let mut br = 26.0 * (1.0 - t) + 11.0 * t;
+                        let mut bg = 36.0 * (1.0 - t) + 15.0 * t;
+                        let mut bb = 58.0 * (1.0 - t) + 26.0 * t;
 
-                        if d > -0.08 {
-                            let rim = (1.0 - (d.abs() / 0.08).min(1.0)).powf(0.7) * 0.75;
-                            br = br * (1.0 - rim) + 56.0 * rim;
-                            bg = bg * (1.0 - rim) + 189.0 * rim;
-                            bb = bb * (1.0 - rim) + 248.0 * rim;
+                        if d > -0.07 {
+                            let rim = (1.0 - (d.abs() / 0.07).min(1.0)) * (0.30 * (1.0 - t) + 0.10 * t);
+                            br = br * (1.0 - rim) + 120.0 * rim;
+                            bg = bg * (1.0 - rim) + 195.0 * rim;
+                            bb = bb * (1.0 - rim) + 255.0 * rim;
                         }
 
-                        if point_in_poly(u, v) {
-                            let bt = ((v + 0.60) / 1.20).clamp(0.0, 1.0);
-                            br = 224.0 * (1.0 - bt) + 56.0 * bt;
-                            bg = 247.0 * (1.0 - bt) + 189.0 * bt;
-                            bb = 255.0 * (1.0 - bt) + 248.0 * bt;
+                        let ut = ((u + 0.46) / 1.06).clamp(0.0, 1.0);
+                        if point_in_tri(u, v, tip, top_wing, notch) {
+                            br = 72.0 * (1.0 - ut) + 196.0 * ut;
+                            bg = 176.0 * (1.0 - ut) + 238.0 * ut;
+                            bb = 255.0;
+                        } else if point_in_tri(u, v, tip, notch, bot_wing) {
+                            br = 21.0 * (1.0 - ut) + 56.0 * ut;
+                            bg = 91.0 * (1.0 - ut) + 152.0 * ut;
+                            bb = 196.0 * (1.0 - ut) + 248.0 * ut;
                         }
 
                         r_acc += br;

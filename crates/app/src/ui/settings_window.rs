@@ -2,6 +2,7 @@ use crate::platform::{
     bring_window_to_front_once, is_auto_start_enabled, is_ffmpeg_available,
     is_native_host_registered, register_native_host, set_auto_start_enabled,
 };
+use crate::ui::canvas_widgets::dart_brand_mark;
 use crate::ui::format::format_bytes;
 use crate::ui::icons::{
     ICON_ACTIVITY, ICON_CHECK, ICON_DOWNLOAD, ICON_EXTERNAL_LINK, ICON_FOLDER_OPEN, ICON_GAUGE,
@@ -2012,10 +2013,26 @@ impl SettingsWindow {
                                     .justify_between()
                                     .items_center()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(format!("Installed Version: {current_ver}")),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(dart_brand_mark(28.0))
+                                            .child(
+                                                v_flex()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .child("Dart Download Manager"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(format!("Installed Version: {current_ver}")),
+                                                    ),
+                                            ),
                                     )
                                     .child(status_badge(
                                         if writable {
