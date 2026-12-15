@@ -721,13 +721,25 @@ impl Render for MainWindow {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(table_header)
                             .child(
                                 div()
-                                    .id("downloads-table-scroll")
+                                    .id("downloads-table-x-scroll")
                                     .flex_1()
+                                    .min_w_0()
                                     .min_h_0()
-                                    .overflow_y_scrollbar()
+                                    .overflow_x_scrollbar()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_w(px(1014.0))
+                                            .h_full()
+                                            .child(table_header)
+                                            .child(
+                                                div()
+                                                    .id("downloads-table-scroll")
+                                                    .flex_1()
+                                                    .min_h_0()
+                                                    .overflow_y_scrollbar()
                                     .child(
                                         v_flex()
                                             .when(is_empty_list, |col| {
@@ -809,6 +821,8 @@ impl Render for MainWindow {
                                                 )
                                             })
                                             .children(table_rows),
+                                                    ),
+                                            ),
                                     ),
                             )
                             .when_some(details_pane, |col, el| col.child(el)),
@@ -2226,44 +2240,53 @@ impl MainWindow {
                     .collect();
 
                 let empty = rows.is_empty();
-                v_flex()
+                div()
+                    .id("details-files-x-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
+                    .overflow_x_scrollbar()
                     .child(
-                        h_flex()
-                            .h(px(26.0))
-                            .px_4()
-                            .bg(table_head_bg)
-                            .border_b_1()
-                            .border_color(border_col)
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(muted)
-                            .child(div().flex_1().child("File"))
-                            .child(div().w(px(124.0)).flex_shrink_0().child("Progress"))
-                            .child(div().w(px(144.0)).flex_shrink_0().text_right().child("Size")),
-                    )
-                    .child(
-                        div()
-                            .id("details-files-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scrollbar()
+                        v_flex()
+                            .w_full()
+                            .min_w(px(540.0))
+                            .h_full()
                             .child(
-                                v_flex()
-                                    .when(empty, |col| {
-                                        col.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .px_4()
-                                                .py_3()
-                                                .child("Waiting for torrent metadata from peers..."),
-                                        )
-                                    })
-                                    .children(rows),
+                                h_flex()
+                                    .h(px(26.0))
+                                    .px_4()
+                                    .bg(table_head_bg)
+                                    .border_b_1()
+                                    .border_color(border_col)
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted)
+                                    .child(div().flex_1().child("File"))
+                                    .child(div().w(px(124.0)).flex_shrink_0().child("Progress"))
+                                    .child(div().w(px(144.0)).flex_shrink_0().text_right().child("Size")),
+                            )
+                            .child(
+                                div()
+                                    .id("details-files-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .child(
+                                        v_flex()
+                                            .when(empty, |col| {
+                                                col.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .px_4()
+                                                        .py_3()
+                                                        .child("Waiting for torrent metadata from peers..."),
+                                                )
+                                            })
+                                            .children(rows),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -2475,44 +2498,58 @@ impl MainWindow {
                                 ),
                         )
                         .child(
-                            h_flex()
-                                .h(px(26.0))
-                                .px_4()
-                                .bg(table_head_bg)
-                                .border_b_1()
-                                .border_color(border_col)
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(muted)
-                                .child(div().flex_1().child("Peer"))
-                                .child(div().w(px(120.0)).flex_shrink_0().child("Client"))
-                                .child(div().w(px(80.0)).flex_shrink_0().child("State"))
-                                .child(div().w(px(84.0)).flex_shrink_0().text_right().child("Down"))
-                                .child(div().w(px(78.0)).flex_shrink_0().text_right().child("Up"))
-                                .child(div().w(px(80.0)).flex_shrink_0().text_right().child("Downloaded"))
-                                .child(div().w(px(66.0)).flex_shrink_0().text_right().child("Conns / Err")),
-                        )
-                        .child(
                             div()
-                                .id("details-conn-scroll")
+                                .id("details-peers-x-scroll")
                                 .flex_1()
+                                .min_w_0()
                                 .min_h_0()
-                                .overflow_y_scrollbar()
+                                .overflow_x_scrollbar()
                                 .child(
                                     v_flex()
-                                        .when(empty_peers, |col| {
-                                            col.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .px_4()
-                                                    .py_3()
-                                                    .child(empty_msg),
-                                            )
-                                        })
-                                        .children(peer_rows),
+                                        .w_full()
+                                        .min_w(px(770.0))
+                                        .h_full()
+                                        .child(
+                                            h_flex()
+                                                .h(px(26.0))
+                                                .px_4()
+                                                .bg(table_head_bg)
+                                                .border_b_1()
+                                                .border_color(border_col)
+                                                .items_center()
+                                                .gap_2()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(muted)
+                                                .child(div().flex_1().child("Peer"))
+                                                .child(div().w(px(120.0)).flex_shrink_0().child("Client"))
+                                                .child(div().w(px(80.0)).flex_shrink_0().child("State"))
+                                                .child(div().w(px(84.0)).flex_shrink_0().text_right().child("Down"))
+                                                .child(div().w(px(78.0)).flex_shrink_0().text_right().child("Up"))
+                                                .child(div().w(px(80.0)).flex_shrink_0().text_right().child("Downloaded"))
+                                                .child(div().w(px(66.0)).flex_shrink_0().text_right().child("Conns / Err")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("details-conn-scroll")
+                                                .flex_1()
+                                                .min_h_0()
+                                                .overflow_y_scrollbar()
+                                                .child(
+                                                    v_flex()
+                                                        .when(empty_peers, |col| {
+                                                            col.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(muted)
+                                                                    .px_4()
+                                                                    .py_3()
+                                                                    .child(empty_msg),
+                                                            )
+                                                        })
+                                                        .children(peer_rows),
+                                                ),
+                                        ),
                                 ),
                         )
                         .into_any_element()
@@ -2644,46 +2681,55 @@ impl MainWindow {
                         .collect();
                     let empty = rows.is_empty();
 
-                    v_flex()
+                    div()
+                        .id("details-workers-x-scroll")
                         .flex_1()
+                        .min_w_0()
                         .min_h_0()
+                        .overflow_x_scrollbar()
                         .child(
-                            h_flex()
-                                .h(px(26.0))
-                                .px_4()
-                                .bg(table_head_bg)
-                                .border_b_1()
-                                .border_color(border_col)
-                                .items_center()
-                                .gap_2()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(muted)
-                                .child(div().w(px(48.0)).flex_shrink_0().child("#"))
-                                .child(div().flex_1().child("Byte Range"))
-                                .child(div().w(px(116.0)).flex_shrink_0().child("Progress"))
-                                .child(div().w(px(92.0)).flex_shrink_0().child("State"))
-                                .child(div().w(px(164.0)).flex_shrink_0().text_right().child("Speed")),
-                        )
-                        .child(
-                            div()
-                                .id("details-conn-scroll")
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scrollbar()
+                            v_flex()
+                                .w_full()
+                                .min_w(px(664.0))
+                                .h_full()
                                 .child(
-                                    v_flex()
-                                        .when(empty, |col| {
-                                            col.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .px_4()
-                                                    .py_3()
-                                                    .child("No active socket workers for this download."),
-                                            )
-                                        })
-                                        .children(rows),
+                                    h_flex()
+                                        .h(px(26.0))
+                                        .px_4()
+                                        .bg(table_head_bg)
+                                        .border_b_1()
+                                        .border_color(border_col)
+                                        .items_center()
+                                        .gap_2()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(muted)
+                                        .child(div().w(px(48.0)).flex_shrink_0().child("#"))
+                                        .child(div().flex_1().child("Byte Range"))
+                                        .child(div().w(px(116.0)).flex_shrink_0().child("Progress"))
+                                        .child(div().w(px(92.0)).flex_shrink_0().child("State"))
+                                        .child(div().w(px(164.0)).flex_shrink_0().text_right().child("Speed")),
+                                )
+                                .child(
+                                    div()
+                                        .id("details-conn-scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scrollbar()
+                                        .child(
+                                            v_flex()
+                                                .when(empty, |col| {
+                                                    col.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .px_4()
+                                                            .py_3()
+                                                            .child("No active socket workers for this download."),
+                                                    )
+                                                })
+                                                .children(rows),
+                                        ),
                                 ),
                         )
                         .into_any_element()
