@@ -9,9 +9,9 @@ use crate::ui::format::{
     format_speed_dual,
 };
 use crate::ui::icons::{
-    ICON_ACTIVITY, ICON_CHECK, ICON_CHECK_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
+    ICON_CHECK, ICON_CHECK_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
     ICON_CIRCLE_CHECK, ICON_CLOCK, ICON_CLOSE, ICON_COPY, ICON_DELETE, ICON_DOWNLOAD,
-    ICON_EXTERNAL_LINK, ICON_FILM, ICON_FOLDER_OPEN, ICON_GLOBE, ICON_INBOX, ICON_LINK,
+    ICON_EXTERNAL_LINK, ICON_FILE, ICON_FILM, ICON_FOLDER_OPEN, ICON_GLOBE, ICON_INBOX, ICON_LINK,
     ICON_PANEL_BOTTOM, ICON_PANEL_BOTTOM_OPEN, ICON_PAUSE, ICON_PLAY, ICON_PLUS, ICON_ROTATE_CW,
     ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD_CHECK, ICON_TRIANGLE_ALERT, btn_icon, file_type_icon,
     ui_icon,
@@ -700,7 +700,6 @@ impl Render for MainWindow {
             muted,
             self.snapshots.len(),
             active_cnt,
-            total_speed,
             self.cached_total_upload_speed,
             global_cap,
             cx,
@@ -1158,41 +1157,6 @@ impl MainWindow {
             .p_2()
             .gap_0p5()
             .child(
-                h_flex()
-                    .px_1p5()
-                    .pt_1()
-                    .pb_2()
-                    .mb_1()
-                    .border_b_1()
-                    .border_color(border_col.opacity(0.6))
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(dart_brand_mark(22.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme.foreground)
-                                    .child("Dart"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(border_col.opacity(0.35))
-                            .font_family("Consolas")
-                            .text_size(px(10.0))
-                            .text_color(muted)
-                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-                    ),
-            )
-            .child(
                 div()
                     .px_2()
                     .py_1()
@@ -1587,44 +1551,50 @@ impl MainWindow {
                                     .child(ui_icon(ft_icon, 14.0, ft_col)),
                             )
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
-                                    .font_weight(if is_selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .truncate()
-                                    .child(snap.filename.clone()),
-                            )
-                            .when_some(kind_tag, |r, (tag, is_torrent_tag)| {
-                                r.child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .flex_shrink_0()
-                                        .bg(if is_torrent_tag {
-                                            torrent_accent.opacity(0.16)
-                                        } else {
-                                            theme.muted
-                                        })
-                                        .when(is_torrent_tag, |b| {
-                                            b.border_1()
-                                                .border_color(torrent_accent.opacity(0.35))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                        })
-                                        .text_color(if is_torrent_tag {
-                                            torrent_accent
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .text_size(px(10.0))
-                                        .child(tag),
-                                )
-                            }),
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(if is_selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .truncate()
+                                            .child(snap.filename.clone()),
+                                    )
+                                    .when_some(kind_tag, |r, (tag, is_torrent_tag)| {
+                                        r.child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .flex_shrink_0()
+                                                .bg(if is_torrent_tag {
+                                                    torrent_accent.opacity(0.14)
+                                                } else {
+                                                    theme.muted
+                                                })
+                                                .when(is_torrent_tag, |b| {
+                                                    b.border_1()
+                                                        .border_color(torrent_accent.opacity(0.30))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                })
+                                                .text_color(if is_torrent_tag {
+                                                    torrent_accent
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .text_size(px(10.0))
+                                                .child(tag),
+                                        )
+                                    }),
+                            ),
                     )
                     // Size column
                     .child(
@@ -1639,7 +1609,21 @@ impl MainWindow {
                             .child(size_str),
                     )
                     // Progress column
-                    .child(
+                    .child(if is_completed {
+                        h_flex()
+                            .w(px(172.0))
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(ui_icon(ICON_CHECK, 12.0, status_color.opacity(0.85)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Completed"),
+                            )
+                            .into_any_element()
+                    } else {
                         h_flex()
                             .w(px(172.0))
                             .flex_shrink_0()
@@ -1679,8 +1663,9 @@ impl MainWindow {
                                     })
                                     .text_right()
                                     .child(format!("{pct:.1}%")),
-                            ),
-                    )
+                            )
+                            .into_any_element()
+                    })
                     // Speed column
                     .child(speed_cell)
                     // ETA column
@@ -1727,17 +1712,23 @@ impl MainWindow {
                                     .px_2()
                                     .py_0p5()
                                     .rounded_full()
-                                    .bg(status_color.opacity(0.12))
+                                    .bg(status_color.opacity(if is_completed { 0.08 } else { 0.14 }))
                                     .border_1()
-                                    .border_color(status_color.opacity(0.26))
+                                    .border_color(status_color.opacity(if is_completed { 0.18 } else { 0.30 }))
                                     .items_center()
                                     .gap_1p5()
-                                    .child(div().size(px(6.0)).rounded_full().bg(status_color).flex_shrink_0())
+                                    .child(
+                                        div()
+                                            .size(px(6.0))
+                                            .rounded_full()
+                                            .bg(status_color.opacity(if is_completed { 0.75 } else { 1.0 }))
+                                            .flex_shrink_0(),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(status_color)
+                                            .text_color(status_color.opacity(if is_completed { 0.85 } else { 1.0 }))
                                             .truncate()
                                             .child(match &snap.status {
                                                 DownloadStatus::Completed => "Done",
@@ -1797,7 +1788,7 @@ impl MainWindow {
                                     Button::new(SharedString::from(format!("ro-{id}")))
                                         .ghost()
                                         .xsmall()
-                                        .icon(btn_icon(ICON_EXTERNAL_LINK))
+                                        .icon(btn_icon(ICON_FILE))
                                         .tooltip("Open File")
                                         .on_click(move |_, _, _| {
                                             let _ = open::that_detached(&save_path);
@@ -1808,7 +1799,7 @@ impl MainWindow {
                                 Button::new(SharedString::from(format!("rg-{id}")))
                                     .ghost()
                                     .xsmall()
-                                    .icon(btn_icon(ICON_ACTIVITY))
+                                    .icon(btn_icon(ICON_EXTERNAL_LINK))
                                     .tooltip("Open Progress Window")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         open_progress_dialog(id, Arc::clone(&this.manager), cx);
@@ -1962,9 +1953,8 @@ impl MainWindow {
                         .flex_1()
                         .min_h_0()
                         .px_4()
-                        .py_2()
+                        .py_2p5()
                         .gap_2()
-                        .child(segment_map_bar(&snap, px(8.0), dark))
                         .child(
                             h_flex()
                                 .gap_6()
@@ -2045,9 +2035,8 @@ impl MainWindow {
                         .flex_1()
                         .min_h_0()
                         .px_4()
-                        .py_2()
+                        .py_2p5()
                         .gap_2()
-                        .child(segment_map_bar(&snap, px(8.0), dark))
                         .child(
                             h_flex()
                                 .gap_6()
@@ -2082,7 +2071,7 @@ impl MainWindow {
                                         ))
                                         .child(kv_row(
                                             "Average",
-                                            format_speed_dual(disp.avg_speed_bps),
+                                            format_speed_dual(effective_avg_speed_bps(&snap, disp.avg_speed_bps)),
                                             muted,
                                         ))
                                         .child(kv_row(
@@ -3107,7 +3096,7 @@ impl MainWindow {
                                     Button::new("det-open")
                                         .ghost()
                                         .xsmall()
-                                        .icon(btn_icon(ICON_EXTERNAL_LINK))
+                                        .icon(btn_icon(ICON_FILE))
                                         .label("Open")
                                         .on_click(move |_, _, _| {
                                             let _ = open::that_detached(&save_path);
@@ -3128,7 +3117,7 @@ impl MainWindow {
                                 Button::new("det-popout")
                                     .ghost()
                                     .xsmall()
-                                    .icon(btn_icon(ICON_ACTIVITY))
+                                    .icon(btn_icon(ICON_EXTERNAL_LINK))
                                     .label("Pop Out")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         open_progress_dialog(id, Arc::clone(&this.manager), cx);
@@ -3136,7 +3125,7 @@ impl MainWindow {
                             )
                             .child(
                                 Button::new("det-delete-disk")
-                                    .danger()
+                                    .ghost()
                                     .xsmall()
                                     .icon(btn_icon(ICON_DELETE))
                                     .label("Delete")
@@ -3205,7 +3194,6 @@ impl MainWindow {
         muted: Hsla,
         total_items: usize,
         active_cnt: usize,
-        total_speed: u64,
         total_upload_speed: u64,
         global_cap: Option<u64>,
         cx: &mut Context<Self>,
@@ -3220,7 +3208,6 @@ impl MainWindow {
         };
 
         let hover_bg = cx.theme().list_hover;
-        let fg = cx.theme().foreground;
 
         h_flex()
             .h(px(26.0))
@@ -3259,21 +3246,15 @@ impl MainWindow {
                             }))
                             .child(limit_str),
                     )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(border_col))
                     .when(total_upload_speed > 0, |row| {
-                        row.child(
-                            div()
-                                .font_family("Consolas")
-                                .text_color(hex(0x1EA896))
-                                .child(format!("↑ {}", format_speed(total_upload_speed))),
-                        )
-                    })
-                    .child(
-                        div()
-                            .font_family("Consolas")
-                            .text_color(if total_speed > 0 { fg } else { muted })
-                            .child(format!("↓ {}", format_speed_dual(total_speed))),
-                    ),
+                        row.child(div().w(px(1.0)).h(px(12.0)).bg(border_col))
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_color(hex(0x1EA896))
+                                    .child(format!("↑ {}", format_speed(total_upload_speed))),
+                            )
+                    }),
             )
             .into_any_element()
     }
@@ -3477,4 +3458,15 @@ fn kv_row(label: &'static str, value: String, muted: Hsla) -> impl IntoElement {
                 .truncate()
                 .child(value),
         )
+}
+
+fn effective_avg_speed_bps(snap: &DownloadSnapshot, disp_avg: u64) -> u64 {
+    if snap.status == DownloadStatus::Completed && snap.downloaded_bytes > 0 {
+        if let Some(done_at) = snap.completed_at {
+            let secs = (done_at - snap.created_at).num_seconds().max(1) as u64;
+            let floor_avg = snap.downloaded_bytes / secs;
+            return disp_avg.max(floor_avg);
+        }
+    }
+    disp_avg
 }
