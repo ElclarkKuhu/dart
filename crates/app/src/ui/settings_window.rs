@@ -1835,7 +1835,7 @@ impl SettingsWindow {
                                                             "winget install Gyan.FFmpeg".to_string(),
                                                         ));
                                                         this.note = Some(
-                                                            "Copied "winget install Gyan.FFmpeg" to clipboard.".into(),
+                                                            "Copied 'winget install Gyan.FFmpeg' to clipboard.".into(),
                                                         );
                                                         cx.notify();
                                                     })),
