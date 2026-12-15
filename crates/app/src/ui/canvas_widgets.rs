@@ -186,10 +186,19 @@ pub fn sparkline_scale_max(history: &[u64]) -> u64 {
 }
 
 pub fn speed_sparkline(history: &[u64], height: Pixels, dark: bool) -> impl IntoElement {
-    let samples = if history.is_empty() {
-        vec![0u64; 60]
-    } else {
+    // Trim leading zero-padding so short transfers fill the chart width cleanly
+    // instead of flat-lining at 0 across most of the plot.
+    let samples = if let Some(first_nz) = history.iter().position(|&v| v > 0) {
+        let start = first_nz.saturating_sub(1);
+        let mut s = history[start..].to_vec();
+        if s.len() == 1 {
+            s.insert(0, 0);
+        }
+        s
+    } else if history.len() >= 2 {
         history.to_vec()
+    } else {
+        vec![0u64; 2]
     };
 
     let bg = if dark { hex(0x13161B) } else { hex(0xF4F6FA) };

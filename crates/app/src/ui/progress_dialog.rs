@@ -6,13 +6,13 @@ use crate::ui::format::{
 };
 use crate::ui::icons::{
     ICON_ACTIVITY, ICON_CHECK, ICON_CHECK_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE,
-    ICON_COPY, ICON_EXTERNAL_LINK, ICON_FILE, ICON_FOLDER_OPEN, ICON_GLOBE, ICON_PAUSE,
+    ICON_COPY, ICON_FILE, ICON_FOLDER_OPEN, ICON_GLOBE, ICON_PAUSE,
     ICON_TRIANGLE_ALERT, btn_icon, file_type_icon, ui_icon,
 };
 use crate::ui::theme::hex;
 use dart_engine::{
-    DownloadId, DownloadKind, DownloadManager, DownloadSnapshot, DownloadStatus, SeedingPolicy,
-    TorrentPeerInfo, WorkerState,
+    ChecksumStatus, DownloadId, DownloadKind, DownloadManager, DownloadSnapshot, DownloadStatus,
+    SeedingPolicy, TorrentPeerInfo, WorkerState,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -368,11 +368,6 @@ impl Render for ProgressDialog {
         let is_completed = snap.status == DownloadStatus::Completed;
         let is_seeding = snap.status == DownloadStatus::Seeding;
         let is_done_or_seeding = is_completed || is_seeding;
-        let bar_pct = if is_done_or_seeding {
-            100.0
-        } else {
-            format_percent(snap.downloaded_bytes, snap.total_bytes)
-        };
         let pct = if is_done_or_seeding {
             100.0
         } else {
@@ -439,14 +434,20 @@ impl Render for ProgressDialog {
         let url_for_copy = snap.url.clone();
         let copied_now = self.copied_until.is_some();
 
-        let track_bg = if dark { hex(0x262930) } else { hex(0xE5E7EB) };
         let scale_max = sparkline_scale_max(&snap.speed_history);
+        let effective_avg_bps = if is_completed && snap.downloaded_bytes > 0 {
+            self.disp_avg_speed_bps
+                .max(snap.downloaded_bytes / elapsed_secs.max(1))
+        } else {
+            self.disp_avg_speed_bps
+        };
 
         let metric_strip = self.render_metric_strip(
             &snap,
             pct,
             &total_str,
             elapsed_secs,
+            effective_avg_bps,
             card_bg,
             border_col,
             muted,
@@ -586,7 +587,7 @@ impl Render for ProgressDialog {
                                             .text_color(muted)
                                             .child(format!(
                                                 "Avg {}  •  Peak {}  •  Disk {}",
-                                                format_speed_dual(self.disp_avg_speed_bps),
+                                                format_speed_dual(effective_avg_bps),
                                                 format_speed_dual(self.disp_peak_bps),
                                                 format_speed(self.disp_disk_io_bps)
                                             )),
@@ -846,7 +847,7 @@ impl Render for ProgressDialog {
                     )
                     // 4-Card KPI Strip
                     .child(metric_strip)
-                    // Progress + Segment Map Card
+                    // Unified Progress & Segment Map Card
                     .child(
                         v_flex()
                             .bg(card_bg)
@@ -855,7 +856,7 @@ impl Render for ProgressDialog {
                             .rounded(px(8.0))
                             .px_3()
                             .py_2p5()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -864,115 +865,99 @@ impl Render for ProgressDialog {
                                     .child(
                                         div()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child("Progress"),
+                                            .child(if is_torrent {
+                                                "Piece Map"
+                                            } else {
+                                                "Progress"
+                                            }),
                                     )
                                     .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(status_color)
-                                            .child(format!("{pct:.2}%")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(track_bg)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(bar_pct / 100.0))
-                                            .bg(status_color),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .pt_0p5()
-                                    .justify_between()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(if is_torrent {
-                                        "Piece Map"
-                                    } else {
-                                        "Segment Map"
-                                    })
-                                    .child(if let Some(ref t) = snap.torrent {
                                         h_flex()
                                             .items_center()
                                             .gap_3()
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .size(px(6.0))
-                                                            .rounded_full()
-                                                            .bg(if is_seeding {
-                                                                torrent_accent
+                                            .when(!is_completed, |row| {
+                                                if let Some(ref t) = snap.torrent {
+                                                    row.child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .text_color(muted)
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(if is_seeding {
+                                                                        torrent_accent
+                                                                    } else {
+                                                                        primary
+                                                                    }),
+                                                            )
+                                                            .child(if t.total_pieces > 0 {
+                                                                format!(
+                                                                    "{} / {} pieces ({})",
+                                                                    t.completed_pieces,
+                                                                    t.total_pieces,
+                                                                    format_bytes(t.piece_length as u64)
+                                                                )
                                                             } else {
-                                                                primary
+                                                                "Resolving metadata...".to_string()
                                                             }),
                                                     )
-                                                    .child(if t.total_pieces > 0 {
-                                                        format!(
-                                                            "{} / {} pieces ({})",
-                                                            t.completed_pieces,
-                                                            t.total_pieces,
-                                                            format_bytes(t.piece_length as u64)
-                                                        )
-                                                    } else {
-                                                        "Resolving metadata...".to_string()
-                                                    }),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        h_flex()
-                                            .items_center()
-                                            .gap_3()
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .size(px(6.0))
-                                                            .rounded_full()
-                                                            .bg(primary),
+                                                } else {
+                                                    row.child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_2p5()
+                                                            .text_color(muted)
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(primary),
+                                                                    )
+                                                                    .child("Done"),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(hex(0x58B4FF)),
+                                                                    )
+                                                                    .child("Active"),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(hex(0xE09B32)),
+                                                                    )
+                                                                    .child("Head"),
+                                                            ),
                                                     )
-                                                    .child("Done"),
-                                            )
+                                                }
+                                            })
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .size(px(6.0))
-                                                            .rounded_full()
-                                                            .bg(hex(0x58B4FF)),
-                                                    )
-                                                    .child("Active"),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .size(px(6.0))
-                                                            .rounded_full()
-                                                            .bg(hex(0xE09B32)),
-                                                    )
-                                                    .child("Head"),
-                                            )
-                                            .into_any_element()
-                                    }),
+                                                div()
+                                                    .font_family("Consolas")
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(status_color)
+                                                    .child(format!("{pct:.2}%")),
+                                            ),
+                                    ),
                             )
-                            .child(segment_map_bar(&snap, px(8.0), dark)),
+                            .child(segment_map_bar(&snap, px(10.0), dark)),
                     )
                     // Expanded chart + tabbed Workers/Limit/Details panel
                     .when_some(expanded_panel, |col, el| col.child(el))
@@ -1062,7 +1047,7 @@ impl Render for ProgressDialog {
                                     Button::new("open-file")
                                         .primary()
                                         .small()
-                                        .icon(btn_icon(ICON_EXTERNAL_LINK))
+                                        .icon(btn_icon(ICON_FILE))
                                         .label(if is_torrent { "Open" } else { "Open File" })
                                         .on_click(move |_, _, _| {
                                             let _ = open::that_detached(&p1);
@@ -1141,6 +1126,7 @@ impl ProgressDialog {
         pct: f32,
         total_str: &str,
         elapsed_secs: u64,
+        effective_avg_bps: u64,
         card_bg: Hsla,
         border_col: Hsla,
         muted: Hsla,
@@ -1204,6 +1190,35 @@ impl ProgressDialog {
         if let Some(ref t) = snap.torrent {
             let is_seeding = snap.status == DownloadStatus::Seeding;
             let is_done = snap.status == DownloadStatus::Completed;
+            if is_done {
+                return h_flex()
+                    .gap_2()
+                    .child(kpi_card(
+                        "Avg Speed",
+                        format_speed(effective_avg_bps),
+                        None,
+                        format!("Peak {}", format_speed(self.disp_peak_bps)),
+                    ))
+                    .child(kpi_card(
+                        "File Size",
+                        format_bytes(self.disp_downloaded),
+                        Some(status_color),
+                        format!("{} pieces", t.total_pieces),
+                    ))
+                    .child(kpi_card(
+                        "Share Ratio",
+                        format_ratio(t.share_ratio),
+                        None,
+                        format!("Uploaded {}", format_bytes(t.uploaded_bytes)),
+                    ))
+                    .child(kpi_card(
+                        "Total Time",
+                        format_eta(Some(elapsed_secs)),
+                        None,
+                        "Completed".to_string(),
+                    ))
+                    .into_any_element();
+            }
             let speed_hero = if is_seeding {
                 format!("↑ {}", format_speed(self.disp_upload_speed_bps))
             } else {
@@ -1264,6 +1279,57 @@ impl ProgressDialog {
                     None,
                     peers_sub,
                 ))
+                .into_any_element();
+        }
+
+        if snap.status == DownloadStatus::Completed {
+            let (fourth_label, fourth_hero, fourth_col, fourth_sub) = match &snap.checksum_result {
+                Some(ChecksumStatus::Verified { algorithm, .. }) => (
+                    "Integrity",
+                    "Verified".to_string(),
+                    Some(status_color),
+                    algorithm.clone(),
+                ),
+                Some(ChecksumStatus::Mismatch { algorithm, .. }) => (
+                    "Integrity",
+                    "Mismatch".to_string(),
+                    Some(hex(0xDC4C46)),
+                    algorithm.clone(),
+                ),
+                _ => {
+                    if let Some(ms) = snap.server_info.as_ref().and_then(|s| s.rtt_ms) {
+                        ("Server", format!("{ms} ms"), None, mode_str)
+                    } else {
+                        (
+                            "Mode",
+                            mode_str,
+                            None,
+                            format!("{} max conns", snap.max_connections),
+                        )
+                    }
+                }
+            };
+            return h_flex()
+                .gap_2()
+                .child(kpi_card(
+                    "Avg Speed",
+                    format_speed(effective_avg_bps),
+                    None,
+                    format_bitrate(effective_avg_bps),
+                ))
+                .child(kpi_card(
+                    "File Size",
+                    format_bytes(self.disp_downloaded),
+                    Some(status_color),
+                    "100% complete".to_string(),
+                ))
+                .child(kpi_card(
+                    "Total Time",
+                    format_eta(Some(elapsed_secs)),
+                    None,
+                    "Completed".to_string(),
+                ))
+                .child(kpi_card(fourth_label, fourth_hero, fourth_col, fourth_sub))
                 .into_any_element();
         }
 
@@ -1909,7 +1975,7 @@ impl ProgressDialog {
                 DownloadStatus::Completed => (
                     ICON_CHECK_CHECK,
                     "Transfer complete",
-                    "All socket workers finished and the file is ready.",
+                    "Download complete. File is ready to open.",
                 ),
                 DownloadStatus::Failed(_) => (
                     ICON_TRIANGLE_ALERT,

@@ -695,7 +695,6 @@ impl SmartTelemetry {
         // Time-constant alpha = 1 - exp(-dt / tau)
         let alpha_fast = 1.0 - (-dt / 1.5).exp();
         let alpha_eta = 1.0 - (-dt / 15.0).exp();
-        let alpha_avg = 1.0 - (-dt / 6.0).exp();
         let alpha_disk = 1.0 - (-dt / 1.5).exp();
 
         if self.active_secs == 0.0 && raw > 0.0 {
@@ -714,10 +713,13 @@ impl SmartTelemetry {
             self.disk_ewma += alpha_disk * (raw_disk - self.disk_ewma);
         }
 
-        self.active_secs += dt;
-        self.integrated_bytes += raw * dt;
-        let session_avg = self.integrated_bytes / self.active_secs.max(0.1);
-        self.avg_ewma += alpha_avg * (session_avg - self.avg_ewma);
+        // Only accumulate active transfer time once data actually starts flowing
+        // so probe/connect latency does not dilute average speed on short files.
+        if self.active_secs > 0.0 || raw > 0.0 {
+            self.active_secs += dt;
+            self.integrated_bytes += raw * dt;
+            self.avg_ewma = self.integrated_bytes / self.active_secs.max(0.1);
+        }
 
         if raw_speed_bps < 512 {
             self.stalled_secs += dt;
@@ -815,5 +817,25 @@ mod telemetry_tests {
             stalled = t.update(0.25, 0, Some(99_750_000), 0);
         }
         assert_eq!(stalled.eta_secs, None);
+    }
+
+    #[test]
+    fn smart_telemetry_avg_speed_not_diluted_by_connect_wait() {
+        let mut t = SmartTelemetry::new();
+        // 2 seconds of 0-byte connect/probe wait
+        for _ in 0..8 {
+            let s = t.update(0.25, 0, Some(4_800_000), 0);
+            assert_eq!(s.avg_bps, 0);
+        }
+        // 4 seconds of 1.2 MB/s transfer
+        let mut last = TelemetrySample::default();
+        for _ in 0..16 {
+            last = t.update(0.25, 1_200_000, Some(1_000_000), 300_000);
+        }
+        assert!(
+            (1_150_000..=1_250_000).contains(&last.avg_bps),
+            "expected ~1.2 MB/s avg, got {}",
+            last.avg_bps
+        );
     }
 }

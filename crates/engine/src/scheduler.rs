@@ -821,7 +821,7 @@ async fn run_multi_socket(
     aimd_samples.push_back((start_instant, initial_bytes));
     let mut short_samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(32);
     short_samples.push_back((start_instant, initial_bytes));
-    let mut history_ring: VecDeque<u64> = VecDeque::from(vec![0u64; 120]);
+    let mut history_ring: VecDeque<u64> = VecDeque::with_capacity(120);
     let disk_counter = coord.writer.disk_written_counter();
     let mut last_disk_bytes = disk_counter.load(Ordering::Relaxed);
     let mut last_telemetry_tick = Instant::now();
@@ -1641,7 +1641,7 @@ async fn run_single_stream(
     let mut last_tick = Instant::now();
     let mut short_samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(32);
     short_samples.push_back((start_instant, 0));
-    let mut history_ring: VecDeque<u64> = VecDeque::from(vec![0u64; 120]);
+    let mut history_ring: VecDeque<u64> = VecDeque::with_capacity(120);
     let disk_counter = writer.disk_written_counter();
     let mut last_disk_bytes = disk_counter.load(Ordering::Relaxed);
     let mut telemetry = crate::types::SmartTelemetry::new();

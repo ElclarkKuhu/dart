@@ -428,7 +428,7 @@ impl DownloadManager {
             speed_limit_bps: req.speed_limit_bps,
             completed_ranges: Vec::new(),
             workers: Vec::new(),
-            speed_history: vec![0; 120],
+            speed_history: Vec::new(),
             checksum_result: None,
             expected_checksum: req.expected_checksum,
             etag: req.known_etag,

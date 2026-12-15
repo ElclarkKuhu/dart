@@ -1278,7 +1278,7 @@ async fn download_segment_batch(
     let mut last_cp_save = Instant::now();
     let mut last_cp_done = done_count.load(Ordering::Relaxed);
     let mut cp_task: Option<tokio::task::JoinHandle<()>> = None;
-    let mut history: VecDeque<u64> = VecDeque::from(vec![0u64; 120]);
+    let mut history: VecDeque<u64> = VecDeque::with_capacity(120);
     let mut ewma = 0.0f64;
     let mut telemetry = crate::types::SmartTelemetry::new();
 
