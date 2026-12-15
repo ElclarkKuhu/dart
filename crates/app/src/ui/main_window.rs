@@ -1187,6 +1187,7 @@ impl MainWindow {
                                             .text_xs()
                                             .font_family("Consolas")
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .when(total_speed == 0, |d| d.text_color(muted))
                                             .child(format_speed(total_speed)),
                                     )
                                     .child(
@@ -1292,7 +1293,7 @@ impl MainWindow {
             )
             .child(
                 div()
-                    .w(px(144.0))
+                    .w(px(132.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1301,7 +1302,8 @@ impl MainWindow {
             )
             .child(
                 div()
-                    .w(px(172.0))
+                    .w(px(184.0))
+                    .pl_3()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1599,7 +1601,7 @@ impl MainWindow {
                     // Size column
                     .child(
                         div()
-                            .w(px(144.0))
+                            .w(px(132.0))
                             .flex_shrink_0()
                             .text_xs()
                             .font_family("Consolas")
@@ -1610,8 +1612,12 @@ impl MainWindow {
                     )
                     // Progress column
                     .child(if is_completed {
+                        let done_label = snap
+                            .completed_at_local_label()
+                            .unwrap_or_else(|| "Completed".to_string());
                         h_flex()
-                            .w(px(172.0))
+                            .w(px(184.0))
+                            .pl_3()
                             .flex_shrink_0()
                             .items_center()
                             .gap_1p5()
@@ -1620,12 +1626,14 @@ impl MainWindow {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("Completed"),
+                                    .truncate()
+                                    .child(done_label),
                             )
                             .into_any_element()
                     } else {
                         h_flex()
-                            .w(px(172.0))
+                            .w(px(184.0))
+                            .pl_3()
                             .flex_shrink_0()
                             .items_center()
                             .gap_2()
@@ -2074,21 +2082,42 @@ impl MainWindow {
                                             format_speed_dual(effective_avg_speed_bps(&snap, disp.avg_speed_bps)),
                                             muted,
                                         ))
-                                        .child(kv_row(
-                                            "Disk I/O",
-                                            format_speed(disp.disk_io_bps),
-                                            muted,
-                                        ))
-                                        .child(kv_row(
-                                            "Connections",
-                                            format!(
-                                                "{} active / {} max  ({})",
-                                                snap.active_connections,
-                                                snap.max_connections,
-                                                if snap.resumable { "Resumable" } else { "Single" }
-                                            ),
-                                            muted,
-                                        ))
+                                        .child(if is_completed {
+                                            kv_row(
+                                                "Completed",
+                                                snap.completed_at_local_label()
+                                                    .unwrap_or_else(|| "—".to_string()),
+                                                muted,
+                                            )
+                                        } else {
+                                            kv_row(
+                                                "Disk I/O",
+                                                format_speed(disp.disk_io_bps),
+                                                muted,
+                                            )
+                                        })
+                                        .child(if is_completed {
+                                            kv_row(
+                                                "Mode",
+                                                if snap.resumable {
+                                                    format!("{} max conns • Resumable", snap.max_connections)
+                                                } else {
+                                                    "Single stream".to_string()
+                                                },
+                                                muted,
+                                            )
+                                        } else {
+                                            kv_row(
+                                                "Connections",
+                                                format!(
+                                                    "{} active / {} max  ({})",
+                                                    snap.active_connections,
+                                                    snap.max_connections,
+                                                    if snap.resumable { "Resumable" } else { "Single" }
+                                                ),
+                                                muted,
+                                            )
+                                        })
                                         .child(kv_row("Checksum", cs_label, muted)),
                                 ),
                         )

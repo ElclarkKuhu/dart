@@ -448,6 +448,31 @@ pub struct DownloadSnapshot {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
+impl DownloadSnapshot {
+    /// Formats `completed_at` in the user's local timezone as a compact label
+    /// (`Today, 13:30`, `Yesterday, 21:04`, or `Dec 12, 09:15`).
+    pub fn completed_at_local_label(&self) -> Option<String> {
+        let done_utc = self.completed_at?;
+        let now_local = chrono::Local::now();
+        Some(format_local_timestamp(done_utc.with_timezone(&chrono::Local), now_local))
+    }
+}
+
+fn format_local_timestamp(
+    ts: chrono::DateTime<chrono::Local>,
+    now: chrono::DateTime<chrono::Local>,
+) -> String {
+    let ts_date = ts.date_naive();
+    let now_date = now.date_naive();
+    if ts_date == now_date {
+        format!("Today, {}", ts.format("%H:%M"))
+    } else if now_date.pred_opt() == Some(ts_date) {
+        format!("Yesterday, {}", ts.format("%H:%M"))
+    } else {
+        ts.format("%b %d, %H:%M").to_string()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum UserAgentMode {
     #[default]
@@ -837,5 +862,17 @@ mod telemetry_tests {
             "expected ~1.2 MB/s avg, got {}",
             last.avg_bps
         );
+    }
+
+    #[test]
+    fn formats_local_completion_timestamp_labels() {
+        let now = chrono::Local::now();
+        assert!(format_local_timestamp(now, now).starts_with("Today, "));
+        let yesterday = now - chrono::Duration::days(1);
+        assert!(format_local_timestamp(yesterday, now).starts_with("Yesterday, "));
+        let older = now - chrono::Duration::days(10);
+        let label = format_local_timestamp(older, now);
+        assert!(!label.starts_with("Today") && !label.starts_with("Yesterday"));
+        assert!(label.contains(", "));
     }
 }
