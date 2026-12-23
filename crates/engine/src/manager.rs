@@ -16,7 +16,12 @@ use crate::torrent::{
 };
 use crate::types::{
     ChecksumStatus, DownloadId, DownloadKind, DownloadRequest, DownloadSnapshot, DownloadStatus,
-    EngineSettings, ProbeResult, SeedingPolicy, StreamProbe, TorrentInfo, TorrentProbe,
+    EngineSettings, ProbeResult, SeedingPolicy, StreamProbe, TorrentInfo, TorrentProbe, YtdlInfo,
+    YtdlOptions, YtdlProbe,
+};
+use crate::ytdl::{
+    YtdlInstallProgress, find_ytdlp, get_ytdlp_version, install_or_update_ytdlp,
+    probe_ytdl as ytdl_probe, run_ytdl_download,
 };
 use anyhow::{Result, bail};
 use chrono::Utc;
@@ -191,6 +196,41 @@ impl DownloadManager {
         kind_hint: Option<DownloadKind>,
     ) -> Result<StreamProbe> {
         stream_probe(url, headers, kind_hint).await
+    }
+
+    /// Probes a video/audio page or playlist using `yt-dlp`.
+    pub async fn probe_ytdl(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        cookies_from_browser: Option<&str>,
+    ) -> Result<YtdlProbe> {
+        let settings = self.settings();
+        ytdl_probe(url, headers, cookies_from_browser, &settings, &self.data_dir).await
+    }
+
+    /// Returns the resolved `yt-dlp` binary path, if installed.
+    pub fn ytdlp_path(&self) -> Option<PathBuf> {
+        let settings = self.settings();
+        find_ytdlp(settings.ytdl_path.as_deref(), Some(&self.data_dir))
+    }
+
+    /// Returns the installed `yt-dlp` path and version string, if available.
+    pub async fn ytdlp_status(&self) -> (Option<PathBuf>, Option<String>) {
+        let Some(exe) = self.ytdlp_path() else {
+            return (None, None);
+        };
+        let ver = get_ytdlp_version(&exe).await.ok();
+        (Some(exe), ver)
+    }
+
+    /// Downloads or updates the managed `yt-dlp` binary into `<data_dir>/bin/`.
+    pub async fn install_ytdlp(
+        &self,
+        on_progress: impl FnMut(YtdlInstallProgress) + Send,
+    ) -> Result<(PathBuf, String)> {
+        let proxy = self.settings().proxy_url;
+        install_or_update_ytdlp(&self.data_dir, proxy.as_deref(), on_progress).await
     }
 
     /// Probes a local `.torrent` file offline without touching the network or BitTorrent session.
@@ -418,7 +458,7 @@ impl DownloadManager {
             avg_speed_bps: 0,
             disk_io_bps: 0,
             eta_secs: None,
-            resumable: kind == DownloadKind::Torrent
+            resumable: matches!(kind, DownloadKind::Torrent | DownloadKind::Ytdl)
                 || (kind == DownloadKind::Http
                     && req.known_accept_ranges == Some(true)
                     && initial_total_bytes.is_some()),
@@ -443,6 +483,27 @@ impl DownloadManager {
             },
             server_info: None,
             torrent: initial_torrent,
+            ytdl: if kind == DownloadKind::Ytdl {
+                let s = self.settings();
+                let mut opts = req.ytdl.unwrap_or_else(|| YtdlOptions {
+                    format_selector: s.ytdl_default_format.clone(),
+                    embed_metadata: s.ytdl_embed_metadata,
+                    cookies_from_browser: s.ytdl_cookies_from_browser.clone(),
+                    ..Default::default()
+                });
+                if opts.cookies_from_browser.is_none() {
+                    opts.cookies_from_browser = s.ytdl_cookies_from_browser.clone();
+                }
+                if opts.format_selector.is_none() && !opts.audio_only {
+                    opts.format_selector = s.ytdl_default_format.clone();
+                }
+                Some(YtdlInfo {
+                    options: opts,
+                    ..Default::default()
+                })
+            } else {
+                None
+            },
             created_at: Utc::now(),
             completed_at: None,
         };
@@ -784,6 +845,7 @@ impl DownloadManager {
             variant,
             expected_checksum,
             captured_hint,
+            ytdl_opts,
         ) = {
             let mut entries = self.entries.write();
             let Some(entry) = entries.get_mut(&id) else {
@@ -806,6 +868,7 @@ impl DownloadManager {
             let max_conns = snap_read.max_connections;
             let variant = snap_read.selected_variant.clone();
             let expected_checksum = snap_read.expected_checksum.clone();
+            let ytdl_opts = snap_read.ytdl.as_ref().map(|y| y.options.clone());
             drop(snap_read);
 
             let captured_hint = entry.captured_hint.take();
@@ -823,6 +886,7 @@ impl DownloadManager {
                 variant,
                 expected_checksum,
                 captured_hint,
+                ytdl_opts,
             )
         };
 
@@ -881,6 +945,31 @@ impl DownloadManager {
                         settings_getter,
                         persist_cb,
                         known,
+                        ctrl,
+                        Arc::clone(&snap_arc),
+                    )
+                    .await
+                }
+                DownloadKind::Ytdl => {
+                    let settings = manager.settings();
+                    let data_dir = manager.data_dir.clone();
+                    let opts = ytdl_opts.unwrap_or_else(|| YtdlOptions {
+                        format_selector: settings.ytdl_default_format.clone(),
+                        embed_metadata: settings.ytdl_embed_metadata,
+                        cookies_from_browser: settings.ytdl_cookies_from_browser.clone(),
+                        ..Default::default()
+                    });
+                    run_ytdl_download(
+                        id,
+                        url,
+                        headers,
+                        save_dir,
+                        filename_opt,
+                        opts,
+                        max_conns,
+                        global_limiter,
+                        settings,
+                        data_dir,
                         ctrl,
                         Arc::clone(&snap_arc),
                     )

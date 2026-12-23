@@ -105,7 +105,7 @@ pub fn open_settings_window(
         let updated = handle.update(cx, |_, window, cx| {
             entity.update(cx, |win, cx| {
                 win.section = section;
-                win.refresh_system_status();
+                win.refresh_system_status(cx);
                 cx.notify();
             });
             window.activate_window();
@@ -164,6 +164,14 @@ pub struct SettingsWindow {
     torrent_port_input: Entity<InputState>,
     torrent_write_cache_input: Entity<InputState>,
     torrent_max_peers_input: Entity<InputState>,
+    ytdl_path_input: Entity<InputState>,
+    ytdl_default_format: String,
+    ytdl_cookies_browser: String,
+    ytdl_embed_metadata: bool,
+    ytdl_ok: bool,
+    ytdl_version: Option<String>,
+    ytdl_installing: bool,
+    ytdl_install_msg: Option<String>,
 
     auto_open: bool,
     auto_close: bool,
@@ -267,6 +275,36 @@ impl SettingsWindow {
                 .placeholder("e.g. 200")
                 .default_value(s.torrent_max_peers.to_string())
         });
+        let ytdl_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Auto-detect PATH or %LOCALAPPDATA%\\Dart\\bin\\yt-dlp.exe")
+                .default_value(s.ytdl_path.clone().unwrap_or_default())
+        });
+        let ytdl_default_format = s
+            .ytdl_default_format
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "best".to_string());
+        let ytdl_cookies_browser = s
+            .ytdl_cookies_from_browser
+            .clone()
+            .unwrap_or_default();
+        let ytdl_ok = manager.ytdlp_path().is_some();
+        if ytdl_ok {
+            let mgr_status = Arc::clone(&manager);
+            let rt_status = rt.clone();
+            cx.spawn(async move |this, cx| {
+                let res = rt_status.spawn(async move { mgr_status.ytdlp_status().await }).await;
+                if let Ok((path, ver)) = res {
+                    let _ = this.update(cx, |win, cx| {
+                        win.ytdl_ok = path.is_some();
+                        win.ytdl_version = ver;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
 
         let last_updater_rev = updater.revision();
         cx.spawn(async move |this, cx| {
@@ -306,6 +344,14 @@ impl SettingsWindow {
             torrent_port_input,
             torrent_write_cache_input,
             torrent_max_peers_input,
+            ytdl_path_input,
+            ytdl_default_format,
+            ytdl_cookies_browser,
+            ytdl_embed_metadata: s.ytdl_embed_metadata,
+            ytdl_ok,
+            ytdl_version: None,
+            ytdl_installing: false,
+            ytdl_install_msg: None,
             auto_open: s.auto_open_progress_dialog,
             auto_close: s.auto_close_progress_dialog,
             minimize_tray: s.minimize_to_tray,
@@ -328,10 +374,32 @@ impl SettingsWindow {
         }
     }
 
-    fn refresh_system_status(&mut self) {
+    fn refresh_system_status(&mut self, cx: &mut Context<Self>) {
         self.auto_start = is_auto_start_enabled();
         self.native_host_ok = is_native_host_registered();
         self.ffmpeg_ok = is_ffmpeg_available();
+        self.ytdl_ok = self.manager.ytdlp_path().is_some();
+        self.spawn_ytdlp_status_check(cx);
+    }
+
+    fn spawn_ytdlp_status_check(&mut self, cx: &mut Context<Self>) {
+        if !self.ytdl_ok {
+            self.ytdl_version = None;
+            return;
+        }
+        let mgr = Arc::clone(&self.manager);
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(async move { mgr.ytdlp_status().await }).await;
+            if let Ok((path, ver)) = res {
+                let _ = this.update(cx, |win, cx| {
+                    win.ytdl_ok = path.is_some();
+                    win.ytdl_version = ver;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn load_from(&mut self, s: &EngineSettings, window: &mut Window, cx: &mut Context<Self>) {
@@ -409,6 +477,16 @@ impl SettingsWindow {
         self.torrent_max_peers_input.update(cx, |st, cx| {
             st.set_value(s.torrent_max_peers.to_string(), window, cx)
         });
+        self.ytdl_path_input.update(cx, |st, cx| {
+            st.set_value(s.ytdl_path.clone().unwrap_or_default(), window, cx)
+        });
+        self.ytdl_default_format = s
+            .ytdl_default_format
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "best".to_string());
+        self.ytdl_cookies_browser = s.ytdl_cookies_from_browser.clone().unwrap_or_default();
+        self.ytdl_embed_metadata = s.ytdl_embed_metadata;
     }
 
     fn apply_and_save(&mut self, close_after: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -535,6 +613,13 @@ impl SettingsWindow {
             self.note = Some(format!("Startup registry error: {e}"));
         }
 
+        let ytdl_path = Some(self.ytdl_path_input.read(cx).value().trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ytdl_default_format = Some(self.ytdl_default_format.clone())
+            .filter(|s| !s.trim().is_empty() && s != "best");
+        let ytdl_cookies_from_browser = Some(self.ytdl_cookies_browser.clone())
+            .filter(|s| !s.trim().is_empty());
+
         let new_settings = EngineSettings {
             default_save_dir,
             max_concurrent_downloads,
@@ -563,16 +648,23 @@ impl SettingsWindow {
             torrent_write_cache_mb,
             torrent_max_peers,
             torrent_enable_upnp: self.torrent_enable_upnp,
+            ytdl_path,
+            ytdl_default_format,
+            ytdl_cookies_from_browser,
+            ytdl_embed_metadata: self.ytdl_embed_metadata,
         };
 
         match self.manager.update_settings(new_settings) {
             Ok(()) => {
                 apply_native_theme(self.dark_mode, cx);
+                self.ytdl_ok = self.manager.ytdlp_path().is_some();
+                self.ytdl_version = None;
                 self.note = Some("Settings saved.".to_string());
                 if close_after {
                     *settings_slot().lock() = None;
                     window.remove_window();
                 } else {
+                    self.spawn_ytdlp_status_check(cx);
                     cx.notify();
                 }
                 true
@@ -1807,6 +1899,14 @@ impl SettingsWindow {
                                                 "Not Found"
                                             },
                                             self.ffmpeg_ok,
+                                        ))
+                                        .child(status_badge(
+                                            if self.ytdl_ok {
+                                                "yt-dlp Ready"
+                                            } else {
+                                                "yt-dlp Missing"
+                                            },
+                                            self.ytdl_ok,
                                         )),
                                 )
                                 .child(
@@ -1847,7 +1947,7 @@ impl SettingsWindow {
                                                     .icon(btn_icon(ICON_ROTATE_CW))
                                                     .label("Re-check")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.refresh_system_status();
+                                                        this.refresh_system_status(cx);
                                                         this.note = Some(if this.ffmpeg_ok {
                                                             "FFmpeg detected.".into()
                                                         } else {
@@ -1882,6 +1982,284 @@ impl SettingsWindow {
                                         }),
                                 ),
                         ),
+                )
+                .child(
+                    v_flex()
+                        .p_3()
+                        .rounded_md()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_col)
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("yt-dlp (Video & Audio Sites)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(match (self.ytdl_ok, self.ytdl_version.as_deref()) {
+                                                    (true, Some(v)) => format!("Installed ({v}) — SHA-256 verified from GitHub Releases"),
+                                                    (true, None) => "Detected and ready".to_string(),
+                                                    (false, _) => "Download yt-dlp to enable YouTube, Twitch, Vimeo, X, playlists & more".to_string(),
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("set-install-ytdlp")
+                                        .with_variant(if self.ytdl_ok {
+                                            ButtonVariant::Secondary
+                                        } else {
+                                            ButtonVariant::Primary
+                                        })
+                                        .small()
+                                        .disabled(self.ytdl_installing)
+                                        .icon(btn_icon(ICON_DOWNLOAD))
+                                        .label(if self.ytdl_installing {
+                                            "Installing..."
+                                        } else if self.ytdl_ok {
+                                            "Update yt-dlp"
+                                        } else {
+                                            "Install yt-dlp"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.ytdl_installing = true;
+                                            this.ytdl_install_msg = Some("Checking latest yt-dlp release...".to_string());
+                                            let mgr = Arc::clone(&this.manager);
+                                            let rt = this.rt.clone();
+                                            let wh = window.window_handle();
+                                            let progress_slot: Arc<Mutex<Option<String>>> =
+                                                Arc::new(Mutex::new(None));
+                                            let progress_cb = Arc::clone(&progress_slot);
+                                            let done = Arc::new(
+                                                std::sync::atomic::AtomicBool::new(false),
+                                            );
+                                            let done_cb = Arc::clone(&done);
+                                            cx.spawn(async move |this, cx| {
+                                                let last_stage = Arc::new(Mutex::new(""));
+                                                let last_push = Arc::new(Mutex::new(
+                                                    std::time::Instant::now()
+                                                        - Duration::from_secs(1),
+                                                ));
+                                                let task = rt.spawn(async move {
+                                                    let out = mgr
+                                                        .install_ytdlp(move |prog| {
+                                                            let now = std::time::Instant::now();
+                                                            let mut prev_stage = last_stage.lock();
+                                                            let mut prev_t = last_push.lock();
+                                                            if *prev_stage != prog.stage
+                                                                || now.duration_since(*prev_t)
+                                                                    >= Duration::from_millis(120)
+                                                            {
+                                                                *prev_stage = prog.stage;
+                                                                *prev_t = now;
+                                                                let msg = match prog.total_bytes {
+                                                                    Some(total)
+                                                                        if total > 0
+                                                                            && prog.downloaded_bytes
+                                                                                > 0 =>
+                                                                    {
+                                                                        let pct = ((prog
+                                                                            .downloaded_bytes
+                                                                            as f64
+                                                                            / total as f64)
+                                                                            * 100.0)
+                                                                            .min(100.0);
+                                                                        format!(
+                                                                            "{}... {:.0}% ({} / {})",
+                                                                            prog.stage,
+                                                                            pct,
+                                                                            format_bytes(
+                                                                                prog.downloaded_bytes
+                                                                            ),
+                                                                            format_bytes(total)
+                                                                        )
+                                                                    }
+                                                                    _ if prog.downloaded_bytes > 0 => {
+                                                                        format!(
+                                                                            "{}... {}",
+                                                                            prog.stage,
+                                                                            format_bytes(
+                                                                                prog.downloaded_bytes
+                                                                            )
+                                                                        )
+                                                                    }
+                                                                    _ => format!("{}...", prog.stage),
+                                                                };
+                                                                *progress_cb.lock() = Some(msg);
+                                                            }
+                                                        })
+                                                        .await;
+                                                    done_cb.store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Release,
+                                                    );
+                                                    out
+                                                });
+                                                while !done
+                                                    .load(std::sync::atomic::Ordering::Acquire)
+                                                {
+                                                    cx.background_executor()
+                                                        .timer(Duration::from_millis(120))
+                                                        .await;
+                                                    if let Some(msg) = progress_slot.lock().take() {
+                                                        let _ = cx.update_window(wh, |_, _, cx| {
+                                                            let _ = this.update(cx, |win, cx| {
+                                                                win.ytdl_install_msg = Some(msg);
+                                                                cx.notify();
+                                                            });
+                                                        });
+                                                    }
+                                                }
+                                                let res = task.await;
+                                                let _ = cx.update_window(wh, |_, _, cx| {
+                                                    let _ = this.update(cx, |win, cx| {
+                                                        win.ytdl_installing = false;
+                                                        match res {
+                                                            Ok(Ok((path, ver))) => {
+                                                                win.ytdl_ok = true;
+                                                                win.ytdl_version = Some(ver.clone());
+                                                                win.ytdl_install_msg = Some(format!(
+                                                                    "Installed yt-dlp {ver} at {}",
+                                                                    path.display()
+                                                                ));
+                                                            }
+                                                            Ok(Err(e)) => {
+                                                                win.ytdl_install_msg = Some(format!(
+                                                                    "yt-dlp install failed: {e}"
+                                                                ));
+                                                            }
+                                                            Err(e) => {
+                                                                win.ytdl_install_msg = Some(format!(
+                                                                    "yt-dlp install task failed: {e}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                });
+                                            })
+                                            .detach();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when_some(self.ytdl_install_msg.clone(), |col, msg| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(msg),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Custom yt-dlp executable path (optional)"),
+                                )
+                                .child(Input::new(&self.ytdl_path_input).small()),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Default quality:"),
+                                )
+                                .children(
+                                    [
+                                        ("best", "Best"),
+                                        ("1080p", "1080p"),
+                                        ("720p", "720p"),
+                                        ("480p", "480p"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(val, lbl)| {
+                                        let active = self.ytdl_default_format == val;
+                                        let val_s = val.to_string();
+                                        Button::new(SharedString::from(format!("set-ytdl-q-{val}")))
+                                            .xsmall()
+                                            .with_variant(if active {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .label(lbl)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.ytdl_default_format = val_s.clone();
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("Cookies from browser:"),
+                                )
+                                .children(
+                                    [
+                                        ("", "None"),
+                                        ("chrome", "Chrome"),
+                                        ("edge", "Edge"),
+                                        ("brave", "Brave"),
+                                        ("firefox", "Firefox"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(val, lbl)| {
+                                        let active = self.ytdl_cookies_browser == val;
+                                        let val_s = val.to_string();
+                                        Button::new(SharedString::from(format!("set-ytdl-ck-{lbl}")))
+                                            .xsmall()
+                                            .with_variant(if active {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
+                                            .label(lbl)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.ytdl_cookies_browser = val_s.clone();
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ),
+                        )
+                        .child(setting_switch_item(
+                            "sw-ytdl-meta",
+                            "Embed metadata tags by default",
+                            "Writes title, artist, and upload metadata into downloaded media files",
+                            self.ytdl_embed_metadata,
+                            muted,
+                            cx.listener(|this, checked: &bool, _, cx| {
+                                this.ytdl_embed_metadata = *checked;
+                                cx.notify();
+                            }),
+                        )),
                 )
                 .into_any_element(),
 

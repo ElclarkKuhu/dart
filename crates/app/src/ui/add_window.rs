@@ -7,7 +7,8 @@ use crate::ui::icons::{
 use crate::ui::progress_dialog::open_progress_dialog;
 use crate::ui::theme::hex;
 use dart_engine::{
-    DownloadKind, DownloadManager, DownloadRequest, StreamVariant, TorrentProbe, is_torrent_source,
+    DownloadKind, DownloadManager, DownloadRequest, StreamVariant, TorrentProbe, YtdlOptions,
+    YtdlProbe, is_torrent_source, is_ytdl_url,
 };
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -24,6 +25,47 @@ enum ProbeUiOutcome {
     Http(dart_engine::ProbeResult),
     Stream(dart_engine::StreamProbe),
     Torrent(TorrentProbe),
+    Ytdl(YtdlProbe),
+}
+
+fn format_duration_short(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn compact_playlist_indices(indices: &[usize]) -> String {
+    if indices.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = indices[0];
+    let mut prev = indices[0];
+    for &n in &indices[1..] {
+        if n == prev + 1 {
+            prev = n;
+        } else {
+            if start == prev {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}-{prev}"));
+            }
+            start = n;
+            prev = n;
+        }
+    }
+    if start == prev {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}-{prev}"));
+    }
+    parts.join(",")
 }
 
 fn is_valid_source(input: &str) -> bool {
@@ -59,10 +101,10 @@ pub fn open_add_window(
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(580.0), px(470.0)),
+            size(px(620.0), px(540.0)),
             cx,
         ))),
-        window_min_size: Some(size(px(500.0), px(390.0))),
+        window_min_size: Some(size(px(520.0), px(420.0))),
         titlebar: Some(TitlebarOptions {
             title: Some("Add Download - Dart".into()),
             ..Default::default()
@@ -97,7 +139,20 @@ pub struct AddDownloadWindow {
     selected_variant_idx: usize,
     torrent_probe: Option<TorrentProbe>,
     selected_torrent_files: Vec<bool>,
+    ytdl_probe: Option<YtdlProbe>,
+    ytdl_force: bool,
+    ytdl_quality: String,
+    ytdl_audio_only: bool,
+    ytdl_audio_format: String,
+    ytdl_embed_subs: bool,
+    ytdl_auto_subs: bool,
+    ytdl_sub_langs_input: Entity<InputState>,
+    ytdl_embed_thumb: bool,
+    ytdl_embed_meta: bool,
+    selected_playlist_items: Vec<bool>,
     detected_kind: Option<DownloadKind>,
+    probed_url: Option<String>,
+    ytdlp_installed: bool,
     pending_headers: HashMap<String, String>,
 }
 
@@ -118,11 +173,11 @@ impl AddDownloadWindow {
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://..., magnet:?xt=urn:btih:..., or path to .torrent")
+                .placeholder("https://..., YouTube/video URL, magnet:?..., or .torrent")
                 .default_value(clip_url)
         });
         let filename_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Auto-detected from server or torrent"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Auto-detected from server, site, or torrent"));
         let dir_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(settings.default_save_dir.to_string_lossy().to_string())
@@ -133,6 +188,18 @@ impl AddDownloadWindow {
         let checksum_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Optional MD5 (32) or SHA-256 (64) hex")
         });
+        let ytdl_sub_langs_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("en.*,en or all")
+                .default_value("en.*,en")
+        });
+        let default_ytdl_quality = settings
+            .ytdl_default_format
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "best".to_string());
+
+        let ytdlp_installed = manager.ytdlp_path().is_some();
 
         Self {
             manager,
@@ -149,8 +216,29 @@ impl AddDownloadWindow {
             selected_variant_idx: 0,
             torrent_probe: None,
             selected_torrent_files: Vec::new(),
+            ytdl_probe: None,
+            ytdl_force: false,
+            ytdl_quality: default_ytdl_quality,
+            ytdl_audio_only: false,
+            ytdl_audio_format: "mp3".to_string(),
+            ytdl_embed_subs: false,
+            ytdl_auto_subs: false,
+            ytdl_sub_langs_input,
+            ytdl_embed_thumb: false,
+            ytdl_embed_meta: settings.ytdl_embed_metadata,
+            selected_playlist_items: Vec::new(),
             detected_kind: None,
+            probed_url: None,
+            ytdlp_installed,
             pending_headers: HashMap::new(),
+        }
+    }
+
+    fn effective_detected_kind(&self, url: &str) -> Option<DownloadKind> {
+        if self.probed_url.as_deref() == Some(url) {
+            self.detected_kind
+        } else {
+            None
         }
     }
 
@@ -159,7 +247,10 @@ impl AddDownloadWindow {
         self.selected_variant_idx = 0;
         self.torrent_probe = None;
         self.selected_torrent_files.clear();
+        self.ytdl_probe = None;
+        self.selected_playlist_items.clear();
         self.detected_kind = None;
+        self.probed_url = None;
     }
 
     fn trigger_probe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -173,12 +264,17 @@ impl AddDownloadWindow {
         }
         self.probing = true;
         let is_torrent = is_torrent_source(&url, None);
+        let is_ytdl = !is_torrent && (self.ytdl_force || is_ytdl_url(&url));
         self.probe_msg = Some(if is_torrent {
             "Inspecting torrent metadata...".to_string()
+        } else if is_ytdl {
+            "Inspecting media with yt-dlp...".to_string()
         } else {
             "Probing URL...".to_string()
         });
         self.reset_probe_state();
+        self.ytdlp_installed = self.manager.ytdlp_path().is_some();
+        let probed_url = url.clone();
         let headers = self.pending_headers.clone();
         let mgr = Arc::clone(&self.manager);
         let rt = self.rt.clone();
@@ -190,6 +286,9 @@ impl AddDownloadWindow {
                     if is_torrent {
                         let tp = mgr.probe_torrent(&url, &headers).await?;
                         Ok::<_, anyhow::Error>(ProbeUiOutcome::Torrent(tp))
+                    } else if is_ytdl {
+                        let yp = mgr.probe_ytdl(&url, &headers, None).await?;
+                        Ok(ProbeUiOutcome::Ytdl(yp))
                     } else if let Some(kind) = dart_engine::stream::detect_stream_kind(&url, None) {
                         let sp = DownloadManager::probe_stream(&url, &headers, Some(kind)).await?;
                         Ok(ProbeUiOutcome::Stream(sp))
@@ -206,6 +305,7 @@ impl AddDownloadWindow {
                     match res {
                         Ok(Ok(ProbeUiOutcome::Http(p))) => {
                             win.detected_kind = Some(DownloadKind::Http);
+                            win.probed_url = Some(probed_url);
                             if win.filename_input.read(cx).value().trim().is_empty() {
                                 win.filename_input.update(cx, |st, cx| {
                                     st.set_value(p.filename.clone(), window, cx)
@@ -230,6 +330,7 @@ impl AddDownloadWindow {
                         }
                         Ok(Ok(ProbeUiOutcome::Stream(sp))) => {
                             win.detected_kind = Some(sp.kind);
+                            win.probed_url = Some(probed_url);
                             if win.filename_input.read(cx).value().trim().is_empty() {
                                 win.filename_input.update(cx, |st, cx| {
                                     st.set_value(sp.suggested_filename.clone(), window, cx)
@@ -245,6 +346,7 @@ impl AddDownloadWindow {
                         }
                         Ok(Ok(ProbeUiOutcome::Torrent(tp))) => {
                             win.detected_kind = Some(DownloadKind::Torrent);
+                            win.probed_url = Some(probed_url);
                             if !tp.name.is_empty()
                                 && win.filename_input.read(cx).value().trim().is_empty()
                             {
@@ -263,6 +365,32 @@ impl AddDownloadWindow {
                                 priv_suffix,
                             ));
                             win.torrent_probe = Some(tp);
+                        }
+                        Ok(Ok(ProbeUiOutcome::Ytdl(yp))) => {
+                            win.detected_kind = Some(DownloadKind::Ytdl);
+                            win.probed_url = Some(probed_url);
+                            if !yp.suggested_filename.is_empty()
+                                && win.filename_input.read(cx).value().trim().is_empty()
+                            {
+                                win.filename_input.update(cx, |st, cx| {
+                                    st.set_value(yp.suggested_filename.clone(), window, cx)
+                                });
+                            }
+                            win.selected_playlist_items = vec![true; yp.entries.len()];
+                            let mut parts = vec![yp.title.clone()];
+                            if let Some(ref up) = yp.uploader {
+                                parts.push(up.clone());
+                            }
+                            if let Some(dur) = yp.duration_secs {
+                                parts.push(format_duration_short(dur));
+                            }
+                            if yp.is_playlist {
+                                parts.push(format!("{} items", yp.entries.len()));
+                            } else if !yp.formats.is_empty() {
+                                parts.push(format!("{} formats", yp.formats.len()));
+                            }
+                            win.probe_msg = Some(parts.join(" • "));
+                            win.ytdl_probe = Some(yp);
                         }
                         Ok(Err(e)) => {
                             win.probe_msg = Some(format!("Probe error: {e}"));
@@ -289,6 +417,11 @@ impl AddDownloadWindow {
             return;
         }
         let is_torrent = is_torrent_source(&url, None);
+        let eff_kind = self.effective_detected_kind(&url);
+        let is_ytdl = !is_torrent
+            && (self.ytdl_force
+                || eff_kind == Some(DownloadKind::Ytdl)
+                || is_ytdl_url(&url));
         let probe_matches_url = self
             .torrent_probe
             .as_ref()
@@ -341,17 +474,80 @@ impl AddDownloadWindow {
             .parse::<u8>()
             .unwrap_or(self.conns_selected)
             .clamp(1, 32);
-        let checksum = if is_torrent {
+        let checksum = if is_torrent || is_ytdl {
             None
         } else {
             Some(self.checksum_input.read(cx).value().trim().to_string()).filter(|s| !s.is_empty())
         };
-        let selected_variant = if is_torrent {
+        let selected_variant = if is_torrent || is_ytdl {
             None
         } else {
             self.variants
                 .get(self.selected_variant_idx)
                 .map(|v| v.id.clone())
+        };
+
+        let ytdl_opts = if is_ytdl {
+            let is_playlist = self
+                .ytdl_probe
+                .as_ref()
+                .is_some_and(|p| p.url == url && p.is_playlist);
+            let playlist_items = if is_playlist {
+                if let Some(ref yp) = self.ytdl_probe {
+                    let chosen: Vec<usize> = yp
+                        .entries
+                        .iter()
+                        .zip(self.selected_playlist_items.iter())
+                        .filter(|(_, sel)| **sel)
+                        .map(|(e, _)| e.index)
+                        .collect();
+                    if chosen.is_empty() {
+                        self.probe_msg =
+                            Some("Select at least one item from the playlist.".to_string());
+                        cx.notify();
+                        return;
+                    }
+                    if chosen.len() < yp.entries.len() {
+                        Some(compact_playlist_indices(&chosen))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let sub_langs = if self.ytdl_embed_subs {
+                Some(self.ytdl_sub_langs_input.read(cx).value().trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            Some(YtdlOptions {
+                format_selector: if self.ytdl_audio_only {
+                    None
+                } else {
+                    Some(self.ytdl_quality.clone())
+                },
+                audio_only: self.ytdl_audio_only,
+                audio_format: if self.ytdl_audio_only {
+                    Some(self.ytdl_audio_format.clone())
+                } else {
+                    None
+                },
+                embed_subtitles: self.ytdl_embed_subs,
+                subtitle_langs: sub_langs,
+                write_auto_subs: self.ytdl_auto_subs,
+                embed_thumbnail: self.ytdl_embed_thumb,
+                embed_metadata: self.ytdl_embed_meta,
+                playlist_items,
+                is_playlist,
+                output_template: None,
+                cookies_from_browser: None,
+            })
+        } else {
+            None
         };
 
         let mut req = DownloadRequest::new(url, save_dir);
@@ -361,11 +557,14 @@ impl AddDownloadWindow {
         req.auto_start = auto_start;
         req.kind = if is_torrent {
             Some(DownloadKind::Torrent)
+        } else if is_ytdl {
+            Some(DownloadKind::Ytdl)
         } else {
-            self.detected_kind.filter(|k| *k != DownloadKind::Torrent)
+            eff_kind.filter(|k| !matches!(k, DownloadKind::Torrent | DownloadKind::Ytdl))
         };
         req.selected_variant = selected_variant;
         req.selected_files = selected_files;
+        req.ytdl = ytdl_opts;
         req.headers = self.pending_headers.clone();
 
         let id = self.manager.add_download(req);
@@ -391,10 +590,18 @@ impl Render for AddDownloadWindow {
         let primary_fg = theme.primary_foreground;
         let list_hover = theme.list_hover;
         let torrent_accent = hex(0x1EA896);
+        let ytdl_accent = hex(0xE14B68);
 
         let cur_url = self.url_input.read(cx).value();
-        let is_torrent = is_torrent_source(cur_url.trim(), None)
-            || self.detected_kind == Some(DownloadKind::Torrent);
+        let trimmed_url = cur_url.trim();
+        let eff_kind = self.effective_detected_kind(trimmed_url);
+        let is_torrent =
+            is_torrent_source(trimmed_url, None) || eff_kind == Some(DownloadKind::Torrent);
+        let is_ytdl = !is_torrent
+            && (self.ytdl_force
+                || eff_kind == Some(DownloadKind::Ytdl)
+                || is_ytdl_url(trimmed_url));
+        let ytdlp_installed = self.ytdlp_installed;
 
         let variant_buttons: Vec<_> = self
             .variants
@@ -571,6 +778,327 @@ impl Render for AddDownloadWindow {
             )
         });
 
+        let ytdl_options_section: Option<AnyElement> = if is_ytdl {
+            let quality_presets = [
+                ("best", "Best"),
+                ("1080p", "1080p"),
+                ("720p", "720p"),
+                ("480p", "480p"),
+            ];
+            let quality_btns: Vec<_> = quality_presets
+                .into_iter()
+                .map(|(val, lbl)| {
+                    let active = !self.ytdl_audio_only && self.ytdl_quality == val;
+                    let val_s = val.to_string();
+                    Button::new(SharedString::from(format!("ytdl-q-{val}")))
+                        .xsmall()
+                        .with_variant(if active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(lbl)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ytdl_audio_only = false;
+                            this.ytdl_quality = val_s.clone();
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+            let audio_fmt_btns: Vec<_> = ["mp3", "m4a", "opus", "flac"]
+                .into_iter()
+                .map(|fmt| {
+                    let active = self.ytdl_audio_format == fmt;
+                    let fmt_s = fmt.to_string();
+                    Button::new(SharedString::from(format!("ytdl-af-{fmt}")))
+                        .xsmall()
+                        .with_variant(if active {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(fmt.to_ascii_uppercase())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ytdl_audio_format = fmt_s.clone();
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+            let playlist_section: Option<AnyElement> = self.ytdl_probe.as_ref().and_then(|yp| {
+                if !yp.is_playlist || yp.entries.is_empty() {
+                    return None;
+                }
+                let total = yp.entries.len();
+                let selected_count = self.selected_playlist_items.iter().filter(|&&s| s).count();
+                let list_h = ((total as f32) * 24.0 + 8.0).clamp(48.0, 128.0);
+                let rows: Vec<AnyElement> = yp
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, e)| {
+                        let checked = self
+                            .selected_playlist_items
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(true);
+                        h_flex()
+                            .id(SharedString::from(format!("add-ytp-{idx}")))
+                            .h(px(23.0))
+                            .px_2()
+                            .rounded_sm()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(move |h| h.bg(list_hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(slot) = this.selected_playlist_items.get_mut(idx) {
+                                    *slot = !*slot;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .size(px(14.0))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(if checked { primary } else { border_col })
+                                    .bg(if checked { primary } else { card_bg })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .when(checked, |b| {
+                                        b.child(ui_icon(ICON_CHECK, 10.0, primary_fg))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(24.0))
+                                    .font_family("Consolas")
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .flex_shrink_0()
+                                    .child(format!("{}.", e.index)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(if checked { fg } else { muted })
+                                    .truncate()
+                                    .child(e.title.clone()),
+                            )
+                            .when_some(e.duration_secs, |r, d| {
+                                r.child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .flex_shrink_0()
+                                        .child(format_duration_short(d)),
+                                )
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+
+                Some(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div().text_xs().text_color(muted).child(format!(
+                                        "Playlist ({selected_count} / {total} selected)"
+                                    )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("add-ytp-all")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("All")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    for s in &mut this.selected_playlist_items {
+                                                        *s = true;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("add-ytp-none")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("None")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    for s in &mut this.selected_playlist_items {
+                                                        *s = false;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("add-ytdl-playlist-scroll")
+                                .h(px(list_h))
+                                .rounded_md()
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(border_col)
+                                .overflow_y_scrollbar()
+                                .p_1()
+                                .child(v_flex().gap_0p5().children(rows)),
+                        )
+                        .into_any_element(),
+                )
+            });
+
+            Some(
+                v_flex()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(card_bg)
+                    .border_1()
+                    .border_color(border_col)
+                    .when(!ytdlp_installed, |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(hex(0xDC4C46))
+                                .child("yt-dlp is not installed yet — install it in Settings -> System & Browser."),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(div().text_xs().text_color(muted).child("Quality:"))
+                            .children(quality_btns)
+                            .child(
+                                Button::new("ytdl-q-audio")
+                                    .xsmall()
+                                    .with_variant(if self.ytdl_audio_only {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("Audio Only")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ytdl_audio_only = true;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(self.ytdl_audio_only, |col| {
+                        col.child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().text_xs().text_color(muted).child("Audio format:"))
+                                .children(audio_fmt_btns),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(
+                                Button::new("ytdl-opt-subs")
+                                    .xsmall()
+                                    .with_variant(if self.ytdl_embed_subs {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("Subtitles")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ytdl_embed_subs = !this.ytdl_embed_subs;
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(self.ytdl_embed_subs, |row| {
+                                row.child(
+                                    Button::new("ytdl-opt-autosubs")
+                                        .xsmall()
+                                        .with_variant(if self.ytdl_auto_subs {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        })
+                                        .label("Auto-subs")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ytdl_auto_subs = !this.ytdl_auto_subs;
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("ytdl-opt-thumb")
+                                    .xsmall()
+                                    .with_variant(if self.ytdl_embed_thumb {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("Thumbnail")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ytdl_embed_thumb = !this.ytdl_embed_thumb;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ytdl-opt-meta")
+                                    .xsmall()
+                                    .with_variant(if self.ytdl_embed_meta {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    })
+                                    .label("Metadata")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ytdl_embed_meta = !this.ytdl_embed_meta;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(self.ytdl_embed_subs, |col| {
+                        col.child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .flex_shrink_0()
+                                        .child("Subtitle langs:"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.ytdl_sub_langs_input).xsmall()),
+                                ),
+                        )
+                    })
+                    .when_some(playlist_section, |col, el| col.child(el))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         v_flex()
             .size_full()
             .bg(bg)
@@ -581,6 +1109,7 @@ impl Render for AddDownloadWindow {
                     .min_h_0()
                     .p_5()
                     .gap_3()
+                    .overflow_y_scrollbar()
                     .child(
                         v_flex()
                             .gap_1()
@@ -611,30 +1140,74 @@ impl Render for AddDownloadWindow {
                                                         .text_color(torrent_accent)
                                                         .child("TORRENT"),
                                                 )
+                                            })
+                                            .when(is_ytdl, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .rounded_sm()
+                                                        .bg(ytdl_accent.opacity(0.16))
+                                                        .border_1()
+                                                        .border_color(ytdl_accent.opacity(0.35))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ytdl_accent)
+                                                        .child("YTDL"),
+                                                )
                                             }),
                                     )
                                     .child(
-                                        Button::new("add-browse-torrent-btn")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(btn_icon(ICON_FILE))
-                                            .label("Browse .torrent")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if let Some(file) = rfd::FileDialog::new()
-                                                    .add_filter("BitTorrent files", &["torrent"])
-                                                    .pick_file()
-                                                {
-                                                    let path_str =
-                                                        file.to_string_lossy().to_string();
-                                                    this.url_input.update(cx, |st, cx| {
-                                                        st.set_value(path_str, window, cx)
-                                                    });
-                                                    this.filename_input.update(cx, |st, cx| {
-                                                        st.set_value("", window, cx)
-                                                    });
-                                                    this.trigger_probe(window, cx);
-                                                }
-                                            })),
+                                        h_flex()
+                                            .gap_1()
+                                            .when(!is_torrent, |row| {
+                                                row.child(
+                                                    Button::new("add-force-ytdl-btn")
+                                                        .xsmall()
+                                                        .with_variant(if self.ytdl_force {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        })
+                                                        .label("Use yt-dlp")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.ytdl_force = !this.ytdl_force;
+                                                            if !this.ytdl_force
+                                                                && this.detected_kind
+                                                                    == Some(DownloadKind::Ytdl)
+                                                            {
+                                                                this.detected_kind = None;
+                                                                this.probed_url = None;
+                                                                this.ytdl_probe = None;
+                                                                this.selected_playlist_items
+                                                                    .clear();
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("add-browse-torrent-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(btn_icon(ICON_FILE))
+                                                    .label("Browse .torrent")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        if let Some(file) = rfd::FileDialog::new()
+                                                            .add_filter("BitTorrent files", &["torrent"])
+                                                            .pick_file()
+                                                        {
+                                                            let path_str =
+                                                                file.to_string_lossy().to_string();
+                                                            this.url_input.update(cx, |st, cx| {
+                                                                st.set_value(path_str, window, cx)
+                                                            });
+                                                            this.filename_input.update(cx, |st, cx| {
+                                                                st.set_value("", window, cx)
+                                                            });
+                                                            this.trigger_probe(window, cx);
+                                                        }
+                                                    })),
+                                            ),
                                     ),
                             )
                             .child(
@@ -697,6 +1270,7 @@ impl Render for AddDownloadWindow {
                         )
                     })
                     .when_some(torrent_files_section, |this, el| this.child(el))
+                    .when_some(ytdl_options_section, |this, el| this.child(el))
                     .child(
                         h_flex()
                             .gap_3()
@@ -704,7 +1278,7 @@ impl Render for AddDownloadWindow {
                                 v_flex()
                                     .flex_1()
                                     .gap_1()
-                                    .child(div().text_xs().text_color(muted).child(if is_torrent {
+                                    .child(div().text_xs().text_color(muted).child(if is_torrent || is_ytdl {
                                         "Name (optional)"
                                     } else {
                                         "Filename"
@@ -763,7 +1337,7 @@ impl Render for AddDownloadWindow {
                                     ),
                             ),
                     )
-                    .when(!is_torrent, |col| {
+                    .when(!is_torrent && !is_ytdl, |col| {
                         col.child(
                             v_flex()
                                 .gap_1()

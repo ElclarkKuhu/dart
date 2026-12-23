@@ -139,13 +139,16 @@ pub fn is_torrent_source(input: &str, content_type: Option<&str>) -> bool {
     false
 }
 
-/// Unified download kind detector covering BitTorrent, HLS, DASH, and HTTP.
+/// Unified download kind detector covering BitTorrent, HLS, DASH, YTDL, and HTTP.
 pub fn detect_download_kind(url: &str, content_type: Option<&str>) -> DownloadKind {
     if is_torrent_source(url, content_type) {
         return DownloadKind::Torrent;
     }
     if let Some(stream_kind) = detect_stream_kind(url, content_type) {
         return stream_kind;
+    }
+    if crate::ytdl::is_ytdl_url(url) {
+        return DownloadKind::Ytdl;
     }
     DownloadKind::Http
 }

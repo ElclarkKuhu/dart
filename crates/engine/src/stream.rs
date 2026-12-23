@@ -256,7 +256,7 @@ pub async fn probe_stream(
                 is_live: parsed.is_dynamic,
             })
         }
-        DownloadKind::Http | DownloadKind::Torrent => bail!("Not a stream manifest"),
+        DownloadKind::Http | DownloadKind::Torrent | DownloadKind::Ytdl => bail!("Not a stream manifest"),
     }
 }
 
@@ -759,7 +759,7 @@ pub async fn run_stream_download(
             )
             .await?
         }
-        DownloadKind::Http | DownloadKind::Torrent => bail!("Expected HLS/DASH kind"),
+        DownloadKind::Http | DownloadKind::Torrent | DownloadKind::Ytdl => bail!("Expected HLS/DASH kind"),
     };
 
     let _ = std::fs::remove_dir_all(&seg_dir);
@@ -1390,7 +1390,7 @@ fn handle_stream_stop(
     }
 }
 
-fn find_ffmpeg() -> Option<PathBuf> {
+pub fn find_ffmpeg() -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let exe = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });

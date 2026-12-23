@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use dart_engine::{
     DownloadKind, DownloadManager, DownloadRequest, DownloadSnapshot, DownloadStatus,
-    SeedingPolicy, TorrentProbe, UpdateChannel, default_data_dir, is_magnet_uri,
-    is_torrent_source,
+    SeedingPolicy, TorrentProbe, UpdateChannel, YtdlOptions, YtdlProbe, default_data_dir,
+    is_magnet_uri, is_torrent_source, is_ytdl_url,
 };
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -83,6 +83,51 @@ enum Commands {
         /// BitTorrent listen port (0 = automatic)
         #[arg(long)]
         torrent_port: Option<u16>,
+        /// Force downloading via yt-dlp (auto-enabled for YouTube, Twitch, Vimeo, X, etc.)
+        #[arg(long)]
+        ytdl: bool,
+        /// Probe a URL with yt-dlp and list available formats, subtitles, and playlist entries
+        #[arg(long)]
+        list_formats: bool,
+        /// yt-dlp format preset or selector (e.g. "best", "1080p", "720p", "137+140")
+        #[arg(short = 'f', long)]
+        format: Option<String>,
+        /// Extract audio only via yt-dlp
+        #[arg(long)]
+        audio_only: bool,
+        /// Target audio format when using --audio-only (mp3, m4a, opus, flac)
+        #[arg(long)]
+        audio_format: Option<String>,
+        /// Download and embed subtitles via yt-dlp
+        #[arg(long)]
+        subs: bool,
+        /// Subtitle language selector for --subs (e.g. "en.*,en" or "all")
+        #[arg(long)]
+        sub_langs: Option<String>,
+        /// Include auto-generated captions with --subs
+        #[arg(long)]
+        auto_subs: bool,
+        /// Embed thumbnail into downloaded media via yt-dlp
+        #[arg(long)]
+        embed_thumbnail: bool,
+        /// Disable embedding metadata tags via yt-dlp
+        #[arg(long)]
+        no_metadata: bool,
+        /// Download URL as a playlist via yt-dlp
+        #[arg(long)]
+        playlist: bool,
+        /// Playlist items to download (e.g. "1,3,5-8")
+        #[arg(long)]
+        playlist_items: Option<String>,
+        /// Browser to extract cookies from for yt-dlp (chrome, edge, brave, firefox)
+        #[arg(long)]
+        cookies_from_browser: Option<String>,
+    },
+    /// Download or update the managed yt-dlp binary (SHA-256 verified)
+    InstallYtdlp {
+        /// Optional proxy URL for downloading yt-dlp
+        #[arg(long)]
+        proxy: Option<String>,
     },
     /// Benchmark Dart multi-socket work-stealing vs single-stream download
     Bench {
@@ -149,6 +194,19 @@ async fn main() -> Result<()> {
             no_dht,
             no_utp,
             torrent_port,
+            ytdl,
+            list_formats,
+            format,
+            audio_only,
+            audio_format,
+            subs,
+            sub_langs,
+            auto_subs,
+            embed_thumbnail,
+            no_metadata,
+            playlist,
+            playlist_items,
+            cookies_from_browser,
         } => {
             cmd_download(DownloadOpts {
                 url,
@@ -165,9 +223,23 @@ async fn main() -> Result<()> {
                 no_dht,
                 no_utp,
                 torrent_port,
+                ytdl,
+                list_formats,
+                format,
+                audio_only,
+                audio_format,
+                subs,
+                sub_langs,
+                auto_subs,
+                embed_thumbnail,
+                no_metadata,
+                playlist,
+                playlist_items,
+                cookies_from_browser,
             })
             .await
         }
+        Commands::InstallYtdlp { proxy } => cmd_install_ytdlp(proxy).await,
         Commands::Bench {
             size_mb,
             per_conn_mbps,
@@ -201,6 +273,82 @@ struct DownloadOpts {
     no_dht: bool,
     no_utp: bool,
     torrent_port: Option<u16>,
+    ytdl: bool,
+    list_formats: bool,
+    format: Option<String>,
+    audio_only: bool,
+    audio_format: Option<String>,
+    subs: bool,
+    sub_langs: Option<String>,
+    auto_subs: bool,
+    embed_thumbnail: bool,
+    no_metadata: bool,
+    playlist: bool,
+    playlist_items: Option<String>,
+    cookies_from_browser: Option<String>,
+}
+
+fn print_ytdl_probe(probe: &YtdlProbe) {
+    println!("Title:      {}", probe.title);
+    if let Some(ref up) = probe.uploader {
+        println!("Uploader:   {up}");
+    }
+    if let Some(ref ext) = probe.extractor {
+        println!("Extractor:  {ext}");
+    }
+    if let Some(dur) = probe.duration_secs {
+        println!("Duration:   {:.0}s", dur);
+    }
+    if probe.is_playlist {
+        println!("Playlist entries ({}):", probe.entries.len());
+        for e in &probe.entries {
+            let dur = e
+                .duration_secs
+                .map(|d| format!(" ({d:.0}s)"))
+                .unwrap_or_default();
+            println!("  [{:>3}] {}{dur}", e.index, e.title);
+        }
+        if !probe.entries.is_empty() {
+            println!("\nTip: use --playlist --playlist-items 1,3-5 to download specific items.");
+        }
+        return;
+    }
+    if !probe.formats.is_empty() {
+        println!("Formats ({}):", probe.formats.len());
+        for f in &probe.formats {
+            println!("  {:>10}  {}", f.format_id, f.label);
+        }
+    }
+    if !probe.subtitles.is_empty() {
+        println!("Subtitles:  {}", probe.subtitles.join(", "));
+    }
+}
+
+async fn cmd_install_ytdlp(proxy: Option<String>) -> Result<()> {
+    let data_dir = default_data_dir();
+    let mut last_stage = "";
+    let (path, version) = dart_engine::install_or_update_ytdlp(
+        &data_dir,
+        proxy.as_deref(),
+        |prog| {
+            if prog.stage != last_stage {
+                if !last_stage.is_empty() {
+                    println!();
+                }
+                last_stage = prog.stage;
+                print!("{}", prog.stage);
+                let _ = std::io::stdout().flush();
+            }
+            if let Some(tot) = prog.total_bytes.filter(|&t| t > 0) {
+                let pct = (prog.downloaded_bytes as f64 / tot as f64 * 100.0).min(100.0);
+                print!("\r{}: {:>5.1}% ({} / {})", prog.stage, pct, fmt_bytes(prog.downloaded_bytes), fmt_bytes(tot));
+                let _ = std::io::stdout().flush();
+            }
+        },
+    )
+    .await?;
+    println!("\nInstalled yt-dlp {version} -> {}", path.display());
+    Ok(())
 }
 
 fn parse_file_indices(spec: &str) -> Result<Vec<usize>> {
@@ -389,6 +537,42 @@ fn format_progress_line(snap: &DownloadSnapshot) -> String {
         );
     }
 
+    if snap.kind == DownloadKind::Ytdl || snap.ytdl.is_some() {
+        let stage = snap
+            .ytdl
+            .as_ref()
+            .and_then(|y| y.stage.as_deref())
+            .filter(|s| !s.is_empty());
+        let label = match (&snap.status, stage) {
+            (DownloadStatus::Muxing, Some(s)) => s,
+            (DownloadStatus::Probing, Some(s)) => s,
+            _ => snap.status.label(),
+        };
+        let pl_part = snap
+            .ytdl
+            .as_ref()
+            .and_then(|y| match (y.playlist_index, y.playlist_total) {
+                (Some(idx), Some(tot)) if tot > 0 => Some(format!(" [{idx}/{tot}]")),
+                (Some(idx), None) => Some(format!(" [#{idx}]")),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let frag_part = match (snap.segments_done, snap.segments_total) {
+            (Some(done), Some(total)) if total > 0 => format!(" | {done}/{total} frags"),
+            _ => String::new(),
+        };
+        return format!(
+            "[{:>11}]{} {:>5.1}% | {} / {} | {}/s{}",
+            label,
+            pl_part,
+            pct,
+            fmt_bytes(snap.downloaded_bytes),
+            total_str,
+            fmt_bytes(snap.instant_speed_bps),
+            frag_part,
+        );
+    }
+
     let mbps = (snap.instant_speed_bps as f64 * 8.0) / 1_000_000.0;
     format!(
         "[{:>6}] {:>5.1}% | {} / {} | {}/s ({:.1} Mbps) | {} conns",
@@ -402,6 +586,21 @@ fn format_progress_line(snap: &DownloadSnapshot) -> String {
     )
 }
 
+fn resolve_ytdl_cli_flags(opts: &DownloadOpts, is_torrent: bool, source: &str) -> (bool, bool, bool, bool) {
+    let audio_only = opts.audio_only || opts.audio_format.is_some();
+    let embed_subtitles = opts.subs || opts.sub_langs.is_some() || opts.auto_subs;
+    let is_playlist = opts.playlist || opts.playlist_items.is_some();
+    let is_ytdl = !is_torrent
+        && (opts.ytdl
+            || opts.list_formats
+            || audio_only
+            || embed_subtitles
+            || is_playlist
+            || opts.format.is_some()
+            || is_ytdl_url(source));
+    (is_ytdl, audio_only, embed_subtitles, is_playlist)
+}
+
 async fn cmd_download(opts: DownloadOpts) -> Result<()> {
     let selected_files = match opts.files.as_deref() {
         Some(spec) => Some(parse_file_indices(spec)?),
@@ -410,14 +609,28 @@ async fn cmd_download(opts: DownloadOpts) -> Result<()> {
     let seeding_policy = parse_seeding_policy(opts.seed.as_deref(), opts.seed_ratio)?;
     let source = normalize_download_source(&opts.url)?;
     let is_torrent = is_torrent_source(&source, None);
+    let (is_ytdl, audio_only, embed_subtitles, is_playlist) =
+        resolve_ytdl_cli_flags(&opts, is_torrent, &source);
 
     if opts.list_files && !is_torrent {
         bail!("--list-files is only supported for magnet: URIs and .torrent files/URLs");
     }
 
     let rt = tokio::runtime::Handle::current();
-    let temp_state = std::env::temp_dir().join(format!("dart-cli-{}", uuid::Uuid::new_v4()));
-    let mgr = DownloadManager::new_with_data_dir(rt, temp_state.clone());
+    let data_dir = if is_ytdl {
+        default_data_dir()
+    } else {
+        std::env::temp_dir().join(format!("dart-cli-{}", uuid::Uuid::new_v4()))
+    };
+    let is_temp_dir = !is_ytdl;
+    let mgr = if is_temp_dir {
+        DownloadManager::new_with_data_dir(rt, data_dir.clone())
+    } else {
+        // Use a temp state dir for CLI downloads, while resolving managed yt-dlp from default_data_dir.
+        let tmp = std::env::temp_dir().join(format!("dart-cli-{}", uuid::Uuid::new_v4()));
+        DownloadManager::new_with_data_dir(rt, tmp)
+    };
+    let temp_state = mgr.data_dir().clone();
 
     if opts.no_dht || opts.no_utp || opts.torrent_port.is_some() {
         let mut settings = mgr.settings();
@@ -431,6 +644,24 @@ async fn cmd_download(opts: DownloadOpts) -> Result<()> {
             settings.torrent_listen_port = port;
         }
         mgr.update_settings(settings)?;
+    }
+
+    if is_ytdl && mgr.settings().ytdl_path.is_none() {
+        if let Some(exe) = dart_engine::find_managed_ytdlp(&data_dir) {
+            let mut settings = mgr.settings();
+            settings.ytdl_path = Some(exe.to_string_lossy().into_owned());
+            mgr.update_settings(settings)?;
+        }
+    }
+
+    if opts.list_formats {
+        let probe_res = mgr
+            .probe_ytdl(&source, &HashMap::new(), opts.cookies_from_browser.as_deref())
+            .await;
+        let _ = std::fs::remove_dir_all(&temp_state);
+        let probe = probe_res?;
+        print_ytdl_probe(&probe);
+        return Ok(());
     }
 
     if opts.list_files {
@@ -453,6 +684,23 @@ async fn cmd_download(opts: DownloadOpts) -> Result<()> {
     req.expected_checksum = opts.checksum;
     req.selected_files = selected_files;
     req.seeding_policy = seeding_policy;
+    if is_ytdl {
+        req.kind = Some(DownloadKind::Ytdl);
+        req.ytdl = Some(YtdlOptions {
+            format_selector: opts.format,
+            audio_only,
+            audio_format: opts.audio_format,
+            embed_subtitles,
+            subtitle_langs: opts.sub_langs,
+            write_auto_subs: opts.auto_subs,
+            embed_thumbnail: opts.embed_thumbnail,
+            embed_metadata: !opts.no_metadata,
+            playlist_items: opts.playlist_items,
+            is_playlist,
+            output_template: None,
+            cookies_from_browser: opts.cookies_from_browser,
+        });
+    }
 
     let id = mgr.add_download(req);
     let start = Instant::now();
@@ -1181,6 +1429,120 @@ mod tests {
         assert!(http_line.contains("50.0%"));
         assert!(http_line.contains("4 conns"));
 
+        // 5. yt-dlp download formatting with playlist item & fragments
+        let mut ytdl_req =
+            DownloadRequest::new("https://www.youtube.com/watch?v=abc", state_dir.clone());
+        ytdl_req.auto_start = false;
+        let ytdl_id = mgr.add_download(ytdl_req);
+        let mut ytdl_snap = mgr.get_snapshot(ytdl_id).expect("ytdl snapshot");
+        ytdl_snap.status = DownloadStatus::Downloading;
+        ytdl_snap.total_bytes = Some(10 * 1024 * 1024);
+        ytdl_snap.downloaded_bytes = 5 * 1024 * 1024;
+        ytdl_snap.instant_speed_bps = 1024 * 1024;
+        ytdl_snap.segments_done = Some(3);
+        ytdl_snap.segments_total = Some(10);
+        if let Some(y) = ytdl_snap.ytdl.as_mut() {
+            y.playlist_index = Some(2);
+            y.playlist_total = Some(5);
+        }
+        let ytdl_line = format_progress_line(&ytdl_snap);
+        assert!(ytdl_line.contains("[2/5]"));
+        assert!(ytdl_line.contains("50.0%"));
+        assert!(ytdl_line.contains("1.00 MB/s"));
+        assert!(ytdl_line.contains("3/10 frags"));
+
+        ytdl_snap.status = DownloadStatus::Muxing;
+        if let Some(y) = ytdl_snap.ytdl.as_mut() {
+            y.stage = Some("Merging streams".to_string());
+        }
+        let mux_line = format_progress_line(&ytdl_snap);
+        assert!(mux_line.contains("Merging streams"));
+
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn couples_ytdl_cli_flags() {
+        let cli = Cli::try_parse_from([
+            "dart-cli",
+            "download",
+            "https://example.com/page",
+            "--audio-format",
+            "opus",
+            "--sub-langs",
+            "en",
+            "--playlist-items",
+            "1-3",
+        ])
+        .unwrap();
+        let Commands::Download { .. } = cli.command else {
+            panic!("expected Download subcommand");
+        };
+        let opts = match cli.command {
+            Commands::Download {
+                url,
+                out,
+                connections,
+                limit_kbps,
+                filename,
+                checksum,
+                upload_limit_kbps,
+                list_files,
+                files,
+                seed,
+                seed_ratio,
+                no_dht,
+                no_utp,
+                torrent_port,
+                ytdl,
+                list_formats,
+                format,
+                audio_only,
+                audio_format,
+                subs,
+                sub_langs,
+                auto_subs,
+                embed_thumbnail,
+                no_metadata,
+                playlist,
+                playlist_items,
+                cookies_from_browser,
+            } => DownloadOpts {
+                url,
+                out,
+                connections,
+                limit_kbps,
+                filename,
+                checksum,
+                upload_limit_kbps,
+                list_files,
+                files,
+                seed,
+                seed_ratio,
+                no_dht,
+                no_utp,
+                torrent_port,
+                ytdl,
+                list_formats,
+                format,
+                audio_only,
+                audio_format,
+                subs,
+                sub_langs,
+                auto_subs,
+                embed_thumbnail,
+                no_metadata,
+                playlist,
+                playlist_items,
+                cookies_from_browser,
+            },
+            _ => unreachable!(),
+        };
+        let (is_ytdl, audio_only, embed_subtitles, is_playlist) =
+            resolve_ytdl_cli_flags(&opts, false, &opts.url);
+        assert!(is_ytdl);
+        assert!(audio_only);
+        assert!(embed_subtitles);
+        assert!(is_playlist);
     }
 }

@@ -79,7 +79,7 @@ impl SidebarFilter {
             Self::Active => s.status.is_active(),
             Self::Queued => s.status == DownloadStatus::Queued,
             Self::Completed => s.status == DownloadStatus::Completed,
-            Self::Streams => matches!(s.kind, DownloadKind::Hls | DownloadKind::Dash),
+            Self::Streams => matches!(s.kind, DownloadKind::Hls | DownloadKind::Dash | DownloadKind::Ytdl),
             Self::Torrents => s.kind == DownloadKind::Torrent,
             Self::Failed => matches!(s.status, DownloadStatus::Failed(_)),
         }
@@ -463,13 +463,21 @@ impl MainWindow {
                     filename,
                     headers,
                     kind,
+                    mut ytdl,
+                    ytdl_embed_metadata_unset,
                 } => {
                     let settings = self.manager.settings();
+                    if ytdl_embed_metadata_unset {
+                        if let Some(ref mut opts) = ytdl {
+                            opts.embed_metadata = settings.ytdl_embed_metadata;
+                        }
+                    }
                     let mut req = DownloadRequest::new(url, settings.default_save_dir);
                     req.filename = filename;
                     req.headers = headers;
                     req.max_connections = settings.default_max_connections;
                     req.kind = Some(kind);
+                    req.ytdl = ytdl;
                     let id = self.manager.add_download(req);
                     self.selected_id = Some(id);
                     self.snapshots = self.manager.list_snapshots();
@@ -1492,9 +1500,10 @@ impl MainWindow {
             "—".to_string()
         };
         let kind_tag = match snap.kind {
-            DownloadKind::Torrent => Some(("TORRENT", true)),
-            DownloadKind::Hls => Some(("HLS", false)),
-            DownloadKind::Dash => Some(("DASH", false)),
+            DownloadKind::Torrent => Some(("TORRENT", Some(torrent_accent))),
+            DownloadKind::Ytdl => Some(("YTDL", Some(hex(0xE14B68)))),
+            DownloadKind::Hls => Some(("HLS", None)),
+            DownloadKind::Dash => Some(("DASH", None)),
             DownloadKind::Http => None,
         };
         let save_path = snap.save_path.clone();
@@ -1570,27 +1579,25 @@ impl MainWindow {
                                             .truncate()
                                             .child(snap.filename.clone()),
                                     )
-                                    .when_some(kind_tag, |r, (tag, is_torrent_tag)| {
+                                    .when_some(kind_tag, |r, (tag, accent_opt)| {
                                         r.child(
                                             div()
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_sm()
                                                 .flex_shrink_0()
-                                                .bg(if is_torrent_tag {
-                                                    torrent_accent.opacity(0.14)
-                                                } else {
-                                                    theme.muted
+                                                .bg(match accent_opt {
+                                                    Some(acc) => acc.opacity(0.14),
+                                                    None => theme.muted,
                                                 })
-                                                .when(is_torrent_tag, |b| {
+                                                .when_some(accent_opt, |b, acc| {
                                                     b.border_1()
-                                                        .border_color(torrent_accent.opacity(0.30))
+                                                        .border_color(acc.opacity(0.30))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                 })
-                                                .text_color(if is_torrent_tag {
-                                                    torrent_accent
-                                                } else {
-                                                    theme.muted_foreground
+                                                .text_color(match accent_opt {
+                                                    Some(acc) => acc,
+                                                    None => theme.muted_foreground,
                                                 })
                                                 .text_size(px(10.0))
                                                 .child(tag),
@@ -1935,7 +1942,22 @@ impl MainWindow {
                     .unwrap_or_else(|| "Unknown".to_string());
                 let status_text = match &snap.status {
                     DownloadStatus::Failed(err) => format!("Failed: {err}"),
-                    other => other.label().to_string(),
+                    other => {
+                        if let Some(ref y) = snap.ytdl {
+                            let mut parts = vec![other.label().to_string()];
+                            if let Some(ref st) = y.stage {
+                                if !st.eq_ignore_ascii_case(other.label()) {
+                                    parts.push(st.clone());
+                                }
+                            }
+                            if let (Some(idx), Some(tot)) = (y.playlist_index, y.playlist_total) {
+                                parts.push(format!("Item {idx}/{tot}"));
+                            }
+                            parts.join(" • ")
+                        } else {
+                            other.label().to_string()
+                        }
+                    }
                 };
 
                 if let Some(ref t) = snap.torrent {

@@ -8,6 +8,8 @@ const optSniff = document.getElementById("opt-sniff");
 const optMinMb = document.getElementById("opt-min-mb");
 const manualUrl = document.getElementById("manual-url");
 const sendUrlBtn = document.getElementById("send-url-btn");
+const ytdlVideoBtn = document.getElementById("ytdl-video-btn");
+const ytdlAudioBtn = document.getElementById("ytdl-audio-btn");
 const streamList = document.getElementById("stream-list");
 const streamCount = document.getElementById("stream-count");
 const toast = document.getElementById("toast");
@@ -108,6 +110,37 @@ async function init() {
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) return;
+
+  const sendCurrentPageYtdl = (audioOnly) => {
+    if (!tab.url || !/^https?:\/\//i.test(tab.url)) {
+      showToast("Current tab is not an http(s) page");
+      return;
+    }
+    chrome.runtime.sendMessage(
+      {
+        type: "send_ytdl",
+        url: tab.url,
+        referer: tab.url,
+        ytdl: audioOnly
+          ? { audio_only: true, audio_format: "mp3", embed_thumbnail: true }
+          : null
+      },
+      (res) => {
+        if (res && res.ok) {
+          showToast(audioOnly ? "Audio download sent via yt-dlp!" : "Video sent via yt-dlp!");
+        } else {
+          showToast((res && res.error) || "Failed to send");
+        }
+      }
+    );
+  };
+
+  if (ytdlVideoBtn) {
+    ytdlVideoBtn.addEventListener("click", () => sendCurrentPageYtdl(false));
+  }
+  if (ytdlAudioBtn) {
+    ytdlAudioBtn.addEventListener("click", () => sendCurrentPageYtdl(true));
+  }
 
   chrome.runtime.sendMessage({ type: "get_tab_streams", tabId: tab.id }, (res) => {
     const streams = (res && res.streams) || [];

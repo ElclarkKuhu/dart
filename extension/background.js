@@ -1,5 +1,6 @@
 const HOST_NAME = "com.dart.host";
 const MENU_DOWNLOAD_LINK = "dart-download-link";
+const MENU_DOWNLOAD_YTDL = "dart-download-ytdl";
 const NATIVE_REQUEST_TIMEOUT_MS = 8000;
 const MAX_CACHED_URLS = 400;
 
@@ -345,7 +346,8 @@ async function forwardDownloadToDart({
   totalBytes = null,
   acceptRanges = null,
   etag = null,
-  lastModified = null
+  lastModified = null,
+  ytdl = null
 }) {
   const trimmedUrl = (url || "").trim();
   if (!trimmedUrl) {
@@ -354,7 +356,7 @@ async function forwardDownloadToDart({
 
   const magnet = isMagnetUrl(trimmedUrl);
   const torrent = magnet || isTorrentUrl(trimmedUrl, mime, filename);
-  const effectiveKind = kind || (torrent ? "Torrent" : isMediaStream(trimmedUrl, mime) || "Http");
+  const effectiveKind = kind || (torrent ? "Torrent" : isMediaStream(trimmedUrl, mime) || null);
 
   let finalHeaders = {};
   if (!magnet && /^https?:\/\//i.test(trimmedUrl)) {
@@ -371,14 +373,19 @@ async function forwardDownloadToDart({
     }
   }
 
-  const finalFilename = effectiveKind === "Torrent" ? null : filename || null;
+  const finalFilename = effectiveKind === "Torrent" || effectiveKind === "Ytdl" ? null : filename || null;
   const payload = {
-    type: "add_download",
+    type: effectiveKind === "Ytdl" ? "add_ytdl" : "add_download",
     url: trimmedUrl,
     filename: finalFilename,
-    headers: finalHeaders,
-    kind: effectiveKind
+    headers: finalHeaders
   };
+  if (effectiveKind) {
+    payload.kind = effectiveKind;
+  }
+  if (ytdl) {
+    payload.ytdl = ytdl;
+  }
 
   if (effectiveKind === "Http") {
     if (typeof totalBytes === "number" && totalBytes > 0) {
@@ -411,6 +418,16 @@ function setupContextMenus() {
         void chrome.runtime.lastError;
       }
     );
+    chrome.contextMenus.create(
+      {
+        id: MENU_DOWNLOAD_YTDL,
+        title: "Download video with Dart (yt-dlp)",
+        contexts: ["page", "link", "video"]
+      },
+      () => {
+        void chrome.runtime.lastError;
+      }
+    );
   });
 }
 
@@ -423,6 +440,21 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === MENU_DOWNLOAD_YTDL) {
+    const targetUrl = (info.linkUrl || info.pageUrl || tab?.url || "").trim();
+    if (!/^https?:\/\//i.test(targetUrl)) return;
+    (async () => {
+      await forwardDownloadToDart({
+        url: targetUrl,
+        filename: null,
+        headers: {},
+        referer: info.pageUrl || tab?.url || null,
+        mime: null,
+        kind: "Ytdl"
+      });
+    })();
+    return;
+  }
   if (info.menuItemId !== MENU_DOWNLOAD_LINK) return;
   const linkUrl = (info.linkUrl || "").trim();
   if (!linkUrl) return;
@@ -529,7 +561,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         headers: msg.headers || {},
         referer: msg.referer || null,
         mime: msg.mime || null,
-        kind: msg.kind || null
+        kind: msg.kind || null,
+        ytdl: msg.ytdl || null
+      });
+      sendResponse(res);
+      return;
+    }
+    if (msg.type === "send_ytdl") {
+      const res = await forwardDownloadToDart({
+        url: msg.url,
+        filename: null,
+        headers: msg.headers || {},
+        referer: msg.referer || null,
+        mime: null,
+        kind: "Ytdl",
+        ytdl: msg.ytdl || null
       });
       sendResponse(res);
       return;

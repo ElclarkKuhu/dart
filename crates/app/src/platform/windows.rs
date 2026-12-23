@@ -708,14 +708,5 @@ pub fn is_native_host_registered() -> bool {
 }
 
 pub fn is_ffmpeg_available() -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    dart_engine::find_ffmpeg().is_some()
 }

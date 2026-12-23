@@ -12,6 +12,7 @@ pub enum DownloadKind {
     Hls,
     Dash,
     Torrent,
+    Ytdl,
 }
 
 impl Default for DownloadKind {
@@ -221,6 +222,129 @@ pub struct TorrentProbe {
     pub files: Vec<TorrentFileInfo>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YtdlOptions {
+    /// yt-dlp format selector (`-f`), e.g. `bestvideo+bestaudio/best`, `bestvideo[height<=1080]+bestaudio/best`, or `137+140`.
+    #[serde(default)]
+    pub format_selector: Option<String>,
+    /// Extract audio track only (`-x`).
+    #[serde(default)]
+    pub audio_only: bool,
+    /// Target audio format when `audio_only` is true (`mp3`, `m4a`, `opus`, `flac`, `wav`).
+    #[serde(default)]
+    pub audio_format: Option<String>,
+    /// Download and embed subtitles (`--embed-subs`).
+    #[serde(default)]
+    pub embed_subtitles: bool,
+    /// Subtitle language selector (`--sub-langs`), e.g. `en.*,en` or `all`.
+    #[serde(default)]
+    pub subtitle_langs: Option<String>,
+    /// Include auto-generated captions when downloading subtitles (`--write-auto-subs`).
+    #[serde(default)]
+    pub write_auto_subs: bool,
+    /// Embed thumbnail into media container (`--embed-thumbnail`).
+    #[serde(default)]
+    pub embed_thumbnail: bool,
+    /// Embed metadata tags (`--embed-metadata`).
+    #[serde(default)]
+    pub embed_metadata: bool,
+    /// Playlist item selection (`--playlist-items`), e.g. `"1,3,5-7"`.
+    #[serde(default)]
+    pub playlist_items: Option<String>,
+    /// Whether the target should be downloaded as a playlist (false passes `--no-playlist`).
+    #[serde(default)]
+    pub is_playlist: bool,
+    /// Optional yt-dlp output template (`-o`), relative to `save_dir`.
+    #[serde(default)]
+    pub output_template: Option<String>,
+    /// Browser name for `--cookies-from-browser` (`chrome`, `edge`, `brave`, `firefox`, etc.).
+    #[serde(default)]
+    pub cookies_from_browser: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct YtdlFormatInfo {
+    pub format_id: String,
+    pub ext: String,
+    #[serde(default)]
+    pub resolution: Option<String>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub vcodec: Option<String>,
+    #[serde(default)]
+    pub acodec: Option<String>,
+    #[serde(default)]
+    pub filesize: Option<u64>,
+    #[serde(default)]
+    pub tbr: Option<f64>,
+    #[serde(default)]
+    pub format_note: Option<String>,
+    #[serde(default)]
+    pub is_video_only: bool,
+    #[serde(default)]
+    pub is_audio_only: bool,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct YtdlPlaylistEntry {
+    pub index: usize,
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub uploader: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YtdlProbe {
+    pub url: String,
+    pub title: String,
+    #[serde(default)]
+    pub uploader: Option<String>,
+    #[serde(default)]
+    pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub extractor: Option<String>,
+    #[serde(default)]
+    pub is_playlist: bool,
+    #[serde(default)]
+    pub formats: Vec<YtdlFormatInfo>,
+    #[serde(default)]
+    pub subtitles: Vec<String>,
+    #[serde(default)]
+    pub entries: Vec<YtdlPlaylistEntry>,
+    pub suggested_filename: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct YtdlInfo {
+    #[serde(default)]
+    pub options: YtdlOptions,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub extractor: Option<String>,
+    #[serde(default)]
+    pub playlist_index: Option<usize>,
+    #[serde(default)]
+    pub playlist_total: Option<usize>,
+    #[serde(default)]
+    pub current_item_title: Option<String>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub ytdlp_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub url: String,
@@ -250,6 +374,8 @@ pub struct DownloadRequest {
     pub known_etag: Option<String>,
     #[serde(default)]
     pub known_last_modified: Option<String>,
+    #[serde(default)]
+    pub ytdl: Option<YtdlOptions>,
 }
 
 fn default_max_connections() -> u8 {
@@ -280,6 +406,7 @@ impl DownloadRequest {
             known_accept_ranges: None,
             known_etag: None,
             known_last_modified: None,
+            ytdl: None,
         }
     }
 }
@@ -444,6 +571,8 @@ pub struct DownloadSnapshot {
     pub server_info: Option<ServerInfo>,
     #[serde(default)]
     pub torrent: Option<TorrentInfo>,
+    #[serde(default)]
+    pub ytdl: Option<YtdlInfo>,
     pub created_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
 }
@@ -564,6 +693,14 @@ pub struct EngineSettings {
     pub torrent_max_peers: u32,
     #[serde(default = "default_true")]
     pub torrent_enable_upnp: bool,
+    #[serde(default)]
+    pub ytdl_path: Option<String>,
+    #[serde(default)]
+    pub ytdl_default_format: Option<String>,
+    #[serde(default)]
+    pub ytdl_cookies_from_browser: Option<String>,
+    #[serde(default = "default_true")]
+    pub ytdl_embed_metadata: bool,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -615,6 +752,10 @@ impl Default for EngineSettings {
             torrent_write_cache_mb: default_torrent_write_cache_mb(),
             torrent_max_peers: default_torrent_max_peers(),
             torrent_enable_upnp: true,
+            ytdl_path: None,
+            ytdl_default_format: None,
+            ytdl_cookies_from_browser: None,
+            ytdl_embed_metadata: true,
         }
     }
 }

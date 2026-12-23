@@ -141,6 +141,8 @@ fn main() {
             filename: None,
             headers: std::collections::HashMap::new(),
             kind: dart_engine::DownloadKind::Torrent,
+            ytdl: None,
+            ytdl_embed_metadata_unset: false,
         });
     }
 

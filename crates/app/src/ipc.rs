@@ -1,5 +1,5 @@
 use anyhow::Result;
-use dart_engine::{DownloadId, DownloadKind, DownloadManager, DownloadRequest};
+use dart_engine::{DownloadId, DownloadKind, DownloadManager, DownloadRequest, YtdlOptions};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -17,6 +17,8 @@ pub enum IpcCommand {
         filename: Option<String>,
         headers: HashMap<String, String>,
         kind: DownloadKind,
+        ytdl: Option<YtdlOptions>,
+        ytdl_embed_metadata_unset: bool,
     },
     DownloadAdded(DownloadId),
     FocusWindow,
@@ -200,7 +202,7 @@ fn handle_payload(
             bridge.push(IpcCommand::FocusWindow);
             serde_json::json!({ "ok": true })
         }
-        "add_download" | "add_stream" | "add_torrent" => {
+        "add_download" | "add_stream" | "add_torrent" | "add_ytdl" => {
             let Some(raw_url) = payload.get("url").and_then(|v| v.as_str()) else {
                 return serde_json::json!({ "ok": false, "error": "Missing URL" });
             };
@@ -217,8 +219,16 @@ fn handle_payload(
                 .get("headers")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
+            let ytdl_raw = payload.get("ytdl");
+            let ytdl_embed_metadata_unset = ytdl_raw
+                .and_then(|v| v.as_object())
+                .is_some_and(|obj| !obj.contains_key("embed_metadata"));
+            let ytdl: Option<YtdlOptions> = ytdl_raw
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
             let kind = if msg_type == "add_torrent" {
                 DownloadKind::Torrent
+            } else if msg_type == "add_ytdl" {
+                DownloadKind::Ytdl
             } else {
                 match payload
                     .get("kind")
@@ -229,6 +239,7 @@ fn handle_payload(
                     Some("torrent") => DownloadKind::Torrent,
                     Some("hls") => DownloadKind::Hls,
                     Some("dash") => DownloadKind::Dash,
+                    Some("ytdl") | Some("yt-dlp") => DownloadKind::Ytdl,
                     Some("http") => DownloadKind::Http,
                     _ => dart_engine::detect_download_kind(url, None),
                 }
@@ -251,11 +262,18 @@ fn handle_payload(
 
             if let Some(mgr) = manager {
                 let settings = mgr.settings();
+                let mut ytdl = ytdl;
+                if ytdl_embed_metadata_unset {
+                    if let Some(ref mut opts) = ytdl {
+                        opts.embed_metadata = settings.ytdl_embed_metadata;
+                    }
+                }
                 let mut req = DownloadRequest::new(url.to_string(), settings.default_save_dir);
                 req.filename = filename;
                 req.headers = headers;
                 req.max_connections = settings.default_max_connections;
                 req.kind = Some(kind);
+                req.ytdl = ytdl;
                 req.known_total_bytes = total_bytes;
                 req.known_accept_ranges = accept_ranges;
                 req.known_etag = etag;
@@ -270,6 +288,8 @@ fn handle_payload(
                 filename,
                 headers,
                 kind,
+                ytdl,
+                ytdl_embed_metadata_unset,
             });
             serde_json::json!({ "ok": true })
         }
@@ -370,6 +390,7 @@ mod tests {
                 filename,
                 headers,
                 kind,
+                ..
             } => {
                 assert_eq!(url, "https://tracker.example.com/download/release.torrent");
                 assert!(filename.is_none());
@@ -384,6 +405,45 @@ mod tests {
                 assert_eq!(*kind, DownloadKind::Torrent);
             }
             _ => panic!("Expected AddDownload for local .torrent"),
+        }
+    }
+
+    #[test]
+    fn handles_ytdl_payloads() {
+        let bridge = IpcBridge::new();
+        let resp = handle_payload(
+            serde_json::json!({
+                "type": "add_ytdl",
+                "url": "https://www.youtube.com/watch?v=abc",
+                "ytdl": {
+                    "audio_only": true,
+                    "audio_format": "mp3",
+                    "embed_thumbnail": true
+                }
+            }),
+            &bridge,
+            None,
+        );
+        assert_eq!(resp["ok"], true);
+        let cmds = bridge.drain();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            IpcCommand::AddDownload {
+                url,
+                kind,
+                ytdl,
+                ytdl_embed_metadata_unset,
+                ..
+            } => {
+                assert_eq!(url, "https://www.youtube.com/watch?v=abc");
+                assert_eq!(*kind, DownloadKind::Ytdl);
+                assert!(*ytdl_embed_metadata_unset);
+                let opts = ytdl.as_ref().expect("expected ytdl options");
+                assert!(opts.audio_only);
+                assert_eq!(opts.audio_format.as_deref(), Some("mp3"));
+                assert!(opts.embed_thumbnail);
+            }
+            _ => panic!("Expected AddDownload for ytdl"),
         }
     }
 }

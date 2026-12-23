@@ -427,6 +427,27 @@ impl Render for ProgressDialog {
             _ => primary,
         };
         let torrent_accent = hex(0x1EA896);
+        let ytdl_accent = hex(0xE14B68);
+        let is_ytdl = snap.kind == DownloadKind::Ytdl;
+        let status_pill_label = if let Some(ref y) = snap.ytdl {
+            if let Some(ref st) = y.stage {
+                if !st.is_empty() && !st.eq_ignore_ascii_case(snap.status.label()) && snap.status.is_active() {
+                    if let (Some(idx), Some(tot)) = (y.playlist_index, y.playlist_total) {
+                        format!("{st} ({idx}/{tot})")
+                    } else {
+                        st.clone()
+                    }
+                } else if let (Some(idx), Some(tot)) = (y.playlist_index, y.playlist_total) {
+                    format!("{} ({idx}/{tot})", snap.status.label())
+                } else {
+                    snap.status.label().to_string()
+                }
+            } else {
+                snap.status.label().to_string()
+            }
+        } else {
+            snap.status.label().to_string()
+        };
 
         let (ft_icon, ft_color) = file_type_icon(&snap.filename, snap.kind);
         let save_path = snap.save_path.clone();
@@ -824,6 +845,21 @@ impl Render for ProgressDialog {
                                                 .child("TORRENT"),
                                         )
                                     })
+                                    .when(is_ytdl, |row| {
+                                        row.child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(ytdl_accent.opacity(0.14))
+                                                .border_1()
+                                                .border_color(ytdl_accent.opacity(0.32))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ytdl_accent)
+                                                .child("YTDL"),
+                                        )
+                                    })
                                     .child(
                                         h_flex()
                                             .px_2p5()
@@ -840,7 +876,7 @@ impl Render for ProgressDialog {
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(status_color)
-                                                    .child(snap.status.label().to_string()),
+                                                    .child(status_pill_label),
                                             ),
                                     ),
                             ),
