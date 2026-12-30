@@ -667,6 +667,8 @@ pub struct EngineSettings {
     pub connect_timeout_secs: u64,
     #[serde(default = "default_max_retries")]
     pub max_retries_per_worker: u32,
+    #[serde(default = "default_http_write_cache_mb")]
+    pub http_write_cache_mb: u32,
     #[serde(default)]
     pub overwrite_existing: bool,
     #[serde(default = "default_true")]
@@ -711,6 +713,10 @@ fn default_max_retries() -> u32 {
     5
 }
 
+fn default_http_write_cache_mb() -> u32 {
+    64
+}
+
 fn default_torrent_write_cache_mb() -> u32 {
     64
 }
@@ -739,6 +745,7 @@ impl Default for EngineSettings {
             user_agent_mode: UserAgentMode::Auto,
             connect_timeout_secs: 15,
             max_retries_per_worker: 5,
+            http_write_cache_mb: default_http_write_cache_mb(),
             overwrite_existing: false,
             auto_verify_checksum: true,
             auto_check_updates: true,

@@ -4,7 +4,7 @@ use crate::http::{
 };
 use crate::limiter::{TokenBucket, acquire_both, adaptive_slice_bytes};
 use crate::ranges::RangeSet;
-use crate::storage::{MetaCheckpoint, PositionalWriter, meta_path_for};
+use crate::storage::{HttpWriteCache, MetaCheckpoint, PositionalWriter, StageOutcome, http_write_cache_bytes_from_mb, meta_path_for};
 use crate::types::{
     DownloadId, DownloadKind, DownloadSnapshot, DownloadStatus, ProbeResult, WorkerSnapshot,
     WorkerState,
@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-const WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024; // 2 MiB reusable double-buffer per worker
+const WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024; // 2 MiB reusable double-buffer per worker (direct mode)
+const WORKER_STAGE_BYTES: usize = 512 * 1024; // 512 KiB staging buffer per worker when RAM write cache is enabled
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 const MIN_STEAL_REMAINING: u64 = 256 * 1024; // 256 KiB minimum slice on normal steal
 const MIN_STRAGGLER_STEAL_REMAINING: u64 = 128 * 1024; // 128 KiB minimum slice on slow straggler
 const MAX_SLICE_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB target slice for keep-alive reuse
@@ -161,9 +163,14 @@ struct Coordinator {
     max_connections: u8,
     etag: Option<String>,
     last_modified: Option<String>,
-    writer: PositionalWriter,
+    write_cache: Arc<HttpWriteCache>,
+    bg_flush_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Byte ranges durably written to disk (used for `.dart.meta` checkpoints and final verify).
     committed: Mutex<RangeSet>,
     committed_version: AtomicU64,
+    /// Byte ranges received into RAM cache or disk (used for gap recovery, completion, and live UI segments).
+    received: Mutex<RangeSet>,
+    received_version: AtomicU64,
     pending_gaps: Mutex<Vec<(u64, u64)>>,
     workers: Mutex<Vec<Arc<WorkerTrack>>>,
     next_worker_id: AtomicU64,
@@ -181,10 +188,19 @@ impl Coordinator {
         self.start_instant.elapsed().as_millis() as u64
     }
 
-    fn commit_range(&self, start: u64, end: u64) {
-        if start < end {
-            let mut committed = self.committed.lock();
-            committed.insert(start, end);
+    fn commit_ranges(&self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut committed = self.committed.lock();
+        let mut changed = false;
+        for &(start, end) in ranges {
+            if start < end {
+                committed.insert(start, end);
+                changed = true;
+            }
+        }
+        if changed {
             self.committed_version.fetch_add(1, Ordering::Release);
         }
     }
@@ -196,17 +212,33 @@ impl Coordinator {
         }
     }
 
+    fn mark_received(&self, start: u64, end: u64) {
+        if start < end {
+            let mut received = self.received.lock();
+            received.insert(start, end);
+            self.received_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
     fn committed_bytes(&self) -> u64 {
         self.committed.lock().total_bytes()
+    }
+
+    fn received_bytes(&self) -> u64 {
+        self.received.lock().total_bytes()
     }
 
     fn is_complete(&self) -> bool {
         self.committed.lock().is_complete(self.total_size)
     }
 
+    fn is_received_complete(&self) -> bool {
+        self.received.lock().is_complete(self.total_size)
+    }
+
     fn remaining_estimated_bytes(&self) -> u64 {
-        let committed = self.committed_bytes();
-        self.total_size.saturating_sub(committed)
+        let received = self.received_bytes();
+        self.total_size.saturating_sub(received)
     }
 
     /// Claims an unclaimed gap (sized for keep-alive socket reuse) or steals half
@@ -348,7 +380,7 @@ impl Coordinator {
             completed_ranges: ranges,
             headers: self.headers.clone(),
         };
-        (cp, self.writer.meta_path().to_path_buf())
+        (cp, self.write_cache.meta_path().to_path_buf())
     }
 
     fn save_checkpoint_sync(&self) {
@@ -748,6 +780,8 @@ async fn run_multi_socket(
         .ok()
         .and_then(|u| u.host_str().map(|s| s.to_string()));
 
+    let cache_budget = http_write_cache_bytes_from_mb(cfg.http_write_cache_mb);
+    let write_cache = Arc::new(HttpWriteCache::new(writer, cache_budget));
     let start_instant = Instant::now();
     let coord = Arc::new(Coordinator {
         start_instant,
@@ -768,7 +802,10 @@ async fn run_multi_socket(
         max_connections,
         etag: probe.etag.clone(),
         last_modified: probe.last_modified.clone(),
-        writer,
+        write_cache,
+        bg_flush_task: Mutex::new(None),
+        received: Mutex::new(initial_ranges.clone()),
+        received_version: AtomicU64::new(0),
         committed: Mutex::new(initial_ranges),
         committed_version: AtomicU64::new(0),
         pending_gaps: Mutex::new(missing_gaps),
@@ -822,7 +859,7 @@ async fn run_multi_socket(
     let mut short_samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(32);
     short_samples.push_back((start_instant, initial_bytes));
     let mut history_ring: VecDeque<u64> = VecDeque::with_capacity(120);
-    let disk_counter = coord.writer.disk_written_counter();
+    let disk_counter = coord.write_cache.disk_written_counter();
     let mut last_disk_bytes = disk_counter.load(Ordering::Relaxed);
     let mut last_telemetry_tick = Instant::now();
     let mut telemetry = crate::types::SmartTelemetry::new();
@@ -836,13 +873,8 @@ async fn run_multi_socket(
         if control.is_stopping() {
             break;
         }
-        let fatal = coord.fatal_error.lock().clone();
-        if let Some(err) = fatal {
-            if let Some(cp_h) = checkpoint_task.take() {
-                let _ = cp_h.await;
-            }
-            coord.save_checkpoint_sync();
-            bail!(err);
+        if coord.fatal_error.lock().is_some() {
+            break;
         }
 
         // Prune completed worker handles periodically to keep memory bounded
@@ -919,8 +951,10 @@ async fn run_multi_socket(
             }
         }
 
-        let committed_now = coord.committed_bytes();
-        let live_total = (committed_now + in_flight_total).min(total_size);
+        let live_total = (initial_bytes
+            + coord.write_cache.total_ingested_bytes()
+            + in_flight_total)
+            .min(total_size);
 
         // 400 ms responsive window for AIMD ramp checks
         aimd_samples.push_back((now, live_total));
@@ -989,9 +1023,10 @@ async fn run_multi_socket(
         let eta_secs = t_sample.eta_secs;
 
         let committed_ver = coord.committed_version.load(Ordering::Acquire);
-        let updated_ranges = if committed_ver != last_snap_committed_ver {
-            last_snap_committed_ver = committed_ver;
-            Some(coord.committed.lock().to_vec())
+        let received_ver = coord.received_version.load(Ordering::Acquire);
+        let updated_ranges = if received_ver != last_snap_committed_ver {
+            last_snap_committed_ver = received_ver;
+            Some(coord.received.lock().to_vec())
         } else {
             None
         };
@@ -1013,7 +1048,7 @@ async fn run_multi_socket(
             snap.speed_history.extend(history_ring.iter().copied());
         }
 
-        if coord.is_complete() && active_workers == 0 {
+        if coord.is_received_complete() && active_workers == 0 {
             break;
         }
 
@@ -1026,12 +1061,12 @@ async fn run_multi_socket(
             for _ in 0..needed {
                 handles.push(spawn_worker(Arc::clone(&coord)));
             }
-        } else if active_workers == 0 && !coord.is_complete() {
+        } else if active_workers == 0 && !coord.is_received_complete() {
             // Ensure at least one worker finishes remaining small gaps
             if !coord.pending_gaps.lock().is_empty() {
                 handles.push(spawn_worker(Arc::clone(&coord)));
             } else {
-                let gaps = coord.committed.lock().missing_gaps(total_size);
+                let gaps = coord.received.lock().missing_gaps(total_size);
                 if !gaps.is_empty() {
                     *coord.pending_gaps.lock() = gaps;
                     handles.push(spawn_worker(Arc::clone(&coord)));
@@ -1107,8 +1142,8 @@ async fn run_multi_socket(
             }
         }
 
-        // Non-blocking dirty-checked periodic checkpoint every 1.5s
-        if now.duration_since(last_checkpoint) >= Duration::from_millis(1500) {
+        // Non-blocking dirty-checked periodic checkpoint (only writes after a real disk flush)
+        if now.duration_since(last_checkpoint) >= CHECKPOINT_INTERVAL {
             last_checkpoint = now;
             let prev_done = checkpoint_task
                 .as_ref()
@@ -1120,12 +1155,36 @@ async fn run_multi_socket(
         }
     }
 
-    // Wait for all workers and any in-flight checkpoint task to flush & exit cleanly
+    // Wait for all workers, any in-flight background flush, and checkpoint task to exit cleanly
     for h in handles {
         let _ = h.await;
     }
     if let Some(cp_h) = checkpoint_task.take() {
         let _ = cp_h.await;
+    }
+    wait_bg_flush(&coord).await;
+
+    // On Cancel, drop buffered RAM immediately without wasting disk I/O
+    if control.current_signal() == ControlSignal::Cancel {
+        let part_path = coord.write_cache.part_path().to_path_buf();
+        let meta_path = coord.write_cache.meta_path().to_path_buf();
+        drop(coord);
+        let _ = std::fs::remove_file(part_path);
+        let _ = std::fs::remove_file(meta_path);
+        let mut snap = snapshot.write();
+        snap.status = DownloadStatus::Cancelled;
+        snap.instant_speed_bps = 0;
+        snap.active_connections = 0;
+        snap.workers.clear();
+        bail!("__CANCELLED__");
+    }
+
+    // Drain any remaining RAM-cached extents to disk in ascending offset order
+    if let Err(err) = flush_cache_all(&coord).await {
+        let mut fatal = coord.fatal_error.lock();
+        if fatal.is_none() {
+            *fatal = Some(err.to_string());
+        }
     }
 
     if let Some(err) = coord.fatal_error.lock().clone() {
@@ -1133,33 +1192,18 @@ async fn run_multi_socket(
         bail!(err);
     }
 
-    match control.current_signal() {
-        ControlSignal::Pause => {
-            coord.save_checkpoint_sync();
-            let committed = coord.committed_bytes();
-            let mut snap = snapshot.write();
-            snap.status = DownloadStatus::Paused;
-            snap.downloaded_bytes = committed;
-            snap.instant_speed_bps = 0;
-            snap.active_connections = 0;
-            snap.workers.clear();
-            snap.completed_ranges = coord.committed.lock().to_vec();
-            bail!("__PAUSED__");
-        }
-        ControlSignal::Cancel => {
-            let part_path = coord.writer.part_path().to_path_buf();
-            let meta_path = coord.writer.meta_path().to_path_buf();
-            drop(coord);
-            let _ = std::fs::remove_file(part_path);
-            let _ = std::fs::remove_file(meta_path);
-            let mut snap = snapshot.write();
-            snap.status = DownloadStatus::Cancelled;
-            snap.instant_speed_bps = 0;
-            snap.active_connections = 0;
-            snap.workers.clear();
-            bail!("__CANCELLED__");
-        }
-        ControlSignal::Run => {}
+    if control.current_signal() == ControlSignal::Pause {
+        coord.save_checkpoint_sync();
+        let committed = coord.committed_bytes();
+        let mut snap = snapshot.write();
+        snap.status = DownloadStatus::Paused;
+        snap.downloaded_bytes = committed;
+        snap.instant_speed_bps = 0;
+        snap.disk_io_bps = 0;
+        snap.active_connections = 0;
+        snap.workers.clear();
+        snap.completed_ranges = coord.committed.lock().to_vec();
+        bail!("__PAUSED__");
     }
 
     // Safety pass: verify complete
@@ -1172,9 +1216,12 @@ async fn run_multi_socket(
         );
     }
 
-    let writer = Arc::try_unwrap(coord)
+    let write_cache = Arc::try_unwrap(coord)
         .map_err(|_| anyhow!("Worker references still alive at finalize"))?
-        .writer;
+        .write_cache;
+    let writer = Arc::try_unwrap(write_cache)
+        .map_err(|_| anyhow!("Write cache references still alive at finalize"))?
+        .into_writer();
 
     let overwrite = get_http_config().overwrite_existing;
     let final_path =
@@ -1220,27 +1267,116 @@ fn spawn_worker_delayed(coord: Arc<Coordinator>, delay_ms: u64) -> tokio::task::
     })
 }
 
-type FlushHandle = tokio::task::JoinHandle<Result<(u64, u64, Vec<u8>)>>;
+type FlushHandle = tokio::task::JoinHandle<Result<(Vec<(u64, u64)>, u64, Vec<u8>)>>;
 
-fn spawn_flush(coord: &Coordinator, buf_start: u64, mut data: Vec<u8>) -> FlushHandle {
-    let len = data.len() as u64;
-    let writer = coord.writer.clone();
+fn spawn_direct_flush(coord: &Coordinator, buf_start: u64, mut data: Vec<u8>) -> FlushHandle {
+    let end = buf_start + data.len() as u64;
+    let cache = Arc::clone(&coord.write_cache);
     tokio::task::spawn_blocking(move || {
-        writer.write_all_at(buf_start, &data)?;
+        let ranges = cache.write_direct(buf_start, &data)?;
         data.clear();
-        Ok((buf_start, buf_start + len, data))
+        Ok((ranges, end, data))
     })
 }
 
-async fn await_flush(
+async fn await_direct_flush(
     coord: &Coordinator,
     track: &WorkerTrack,
     handle: FlushHandle,
 ) -> Result<Vec<u8>> {
-    let (start, end, recycled) = handle.await.context("Disk write task panicked")??;
+    let (ranges, end, recycled) = handle.await.context("Disk write task panicked")??;
     track.flushed_up_to.store(end, Ordering::Release);
-    coord.commit_range(start, end);
+    for &(s, e) in &ranges {
+        coord.mark_received(s, e);
+    }
+    coord.commit_ranges(&ranges);
     Ok(recycled)
+}
+
+fn trigger_bg_flush(coord: &Arc<Coordinator>) {
+    if !coord.write_cache.try_claim_bg_flush() {
+        return;
+    }
+    let coord_bg = Arc::clone(coord);
+    let handle = tokio::spawn(async move {
+        struct BgGuard(Arc<HttpWriteCache>);
+        impl Drop for BgGuard {
+            fn drop(&mut self) {
+                self.0.release_bg_flush();
+            }
+        }
+        let _guard = BgGuard(Arc::clone(&coord_bg.write_cache));
+        let cache = Arc::clone(&coord_bg.write_cache);
+        match tokio::task::spawn_blocking(move || cache.flush_soft()).await {
+            Ok(Ok(ranges)) => coord_bg.commit_ranges(&ranges),
+            Ok(Err(err)) => {
+                let mut fatal = coord_bg.fatal_error.lock();
+                if fatal.is_none() {
+                    *fatal = Some(err.to_string());
+                }
+            }
+            Err(err) => {
+                let mut fatal = coord_bg.fatal_error.lock();
+                if fatal.is_none() {
+                    *fatal = Some(format!("Disk write task panicked: {err}"));
+                }
+            }
+        }
+    });
+    let _prev = coord.bg_flush_task.lock().replace(handle);
+}
+
+async fn wait_bg_flush(coord: &Arc<Coordinator>) {
+    let handle = coord.bg_flush_task.lock().take();
+    if let Some(h) = handle {
+        let _ = h.await;
+    }
+}
+
+async fn flush_cache_all(coord: &Arc<Coordinator>) -> Result<()> {
+    wait_bg_flush(coord).await;
+    let cache = Arc::clone(&coord.write_cache);
+    let ranges = tokio::task::spawn_blocking(move || cache.flush_all())
+        .await
+        .context("Disk write task panicked")??;
+    coord.commit_ranges(&ranges);
+    Ok(())
+}
+
+async fn stage_buf_to_cache(
+    coord: &Arc<Coordinator>,
+    track: &WorkerTrack,
+    buf_start: u64,
+    cursor: u64,
+    write_buf: &mut Vec<u8>,
+) -> Result<()> {
+    if write_buf.is_empty() {
+        return Ok(());
+    }
+    let outcome = coord.write_cache.stage_write(buf_start, write_buf);
+    write_buf.clear();
+    track.flushed_up_to.store(cursor, Ordering::Release);
+    coord.mark_received(buf_start, cursor);
+    match outcome {
+        StageOutcome::Buffered {
+            need_hard_flush: true,
+            ..
+        } => {
+            let cache = Arc::clone(&coord.write_cache);
+            let ranges = tokio::task::spawn_blocking(move || cache.flush_hard())
+                .await
+                .context("Disk write task panicked")??;
+            coord.commit_ranges(&ranges);
+        }
+        StageOutcome::Buffered {
+            need_soft_flush: true,
+            ..
+        } => {
+            trigger_bg_flush(coord);
+        }
+        StageOutcome::Buffered { .. } | StageOutcome::Direct => {}
+    }
+    Ok(())
 }
 
 async fn worker_loop(coord: Arc<Coordinator>, track: Arc<WorkerTrack>) {
@@ -1291,8 +1427,14 @@ async fn worker_loop(coord: Arc<Coordinator>, track: Arc<WorkerTrack>) {
     let max_retries = get_http_config().max_retries_per_worker.clamp(1, 20);
     let base_headers = build_header_map(&coord.headers);
 
-    // Pre-allocate reusable double buffers once per worker (zero reallocation across flushes/segments)
-    let buf_cap = (coord.total_size.min(WRITE_BUFFER_BYTES as u64) as usize).max(64 * 1024);
+    // Pre-allocate reusable staging/double buffers once per worker
+    let cache_enabled = coord.write_cache.budget_bytes() > 0;
+    let stage_threshold = if cache_enabled {
+        WORKER_STAGE_BYTES
+    } else {
+        WRITE_BUFFER_BYTES
+    };
+    let buf_cap = (coord.total_size.min(stage_threshold as u64) as usize).max(64 * 1024);
     let mut write_buf = Vec::with_capacity(buf_cap);
     let mut spare_buf: Option<Vec<u8>> = None;
 
@@ -1507,23 +1649,38 @@ async fn worker_loop(coord: Arc<Coordinator>, track: Arc<WorkerTrack>) {
                         Ordering::Release,
                     );
 
-                    if write_buf.len() >= WRITE_BUFFER_BYTES
-                        || last_flush.elapsed() >= Duration::from_secs(1)
-                    {
-                        if let Some(prev) = pending_flush.take() {
-                            match await_flush(&coord, &track, prev).await {
-                                Ok(recycled) => spare_buf = Some(recycled),
-                                Err(err) => {
-                                    *coord.fatal_error.lock() = Some(err.to_string());
-                                    break 'outer;
+                    let flush_due = if cache_enabled {
+                        write_buf.len() >= stage_threshold
+                            || last_flush.elapsed() >= Duration::from_millis(500)
+                    } else {
+                        write_buf.len() >= WRITE_BUFFER_BYTES
+                            || last_flush.elapsed() >= Duration::from_secs(1)
+                    };
+                    if flush_due {
+                        if cache_enabled {
+                            if let Err(err) =
+                                stage_buf_to_cache(&coord, &track, buf_start, cursor, &mut write_buf)
+                                    .await
+                            {
+                                *coord.fatal_error.lock() = Some(err.to_string());
+                                break 'outer;
+                            }
+                        } else {
+                            if let Some(prev) = pending_flush.take() {
+                                match await_direct_flush(&coord, &track, prev).await {
+                                    Ok(recycled) => spare_buf = Some(recycled),
+                                    Err(err) => {
+                                        *coord.fatal_error.lock() = Some(err.to_string());
+                                        break 'outer;
+                                    }
                                 }
                             }
+                            let next_buf = spare_buf
+                                .take()
+                                .unwrap_or_else(|| Vec::with_capacity(buf_cap));
+                            let data = std::mem::replace(&mut write_buf, next_buf);
+                            pending_flush = Some(spawn_direct_flush(&coord, buf_start, data));
                         }
-                        let next_buf = spare_buf
-                            .take()
-                            .unwrap_or_else(|| Vec::with_capacity(buf_cap));
-                        let data = std::mem::replace(&mut write_buf, next_buf);
-                        pending_flush = Some(spawn_flush(&coord, buf_start, data));
                         buf_start = cursor;
                         last_flush = Instant::now();
                     }
@@ -1535,7 +1692,7 @@ async fn worker_loop(coord: Arc<Coordinator>, track: Arc<WorkerTrack>) {
             }
 
             if let Some(prev) = pending_flush.take() {
-                match await_flush(&coord, &track, prev).await {
+                match await_direct_flush(&coord, &track, prev).await {
                     Ok(recycled) => spare_buf = Some(recycled),
                     Err(err) => {
                         *coord.fatal_error.lock() = Some(err.to_string());
@@ -1544,16 +1701,25 @@ async fn worker_loop(coord: Arc<Coordinator>, track: Arc<WorkerTrack>) {
                 }
             }
             if !write_buf.is_empty() {
-                let next_buf = spare_buf
-                    .take()
-                    .unwrap_or_else(|| Vec::with_capacity(buf_cap));
-                let data = std::mem::replace(&mut write_buf, next_buf);
-                let h = spawn_flush(&coord, buf_start, data);
-                match await_flush(&coord, &track, h).await {
-                    Ok(recycled) => spare_buf = Some(recycled),
-                    Err(err) => {
+                if cache_enabled {
+                    if let Err(err) =
+                        stage_buf_to_cache(&coord, &track, buf_start, cursor, &mut write_buf).await
+                    {
                         *coord.fatal_error.lock() = Some(err.to_string());
                         break 'outer;
+                    }
+                } else {
+                    let next_buf = spare_buf
+                        .take()
+                        .unwrap_or_else(|| Vec::with_capacity(buf_cap));
+                    let data = std::mem::replace(&mut write_buf, next_buf);
+                    let h = spawn_direct_flush(&coord, buf_start, data);
+                    match await_direct_flush(&coord, &track, h).await {
+                        Ok(recycled) => spare_buf = Some(recycled),
+                        Err(err) => {
+                            *coord.fatal_error.lock() = Some(err.to_string());
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -1612,6 +1778,9 @@ async fn run_single_stream(
     })
     .await
     .context("Storage open task panicked")??;
+    let cache_budget = http_write_cache_bytes_from_mb(get_http_config().http_write_cache_mb);
+    let write_cache = Arc::new(HttpWriteCache::new(writer, cache_budget));
+    let cache_enabled = write_cache.budget_bytes() > 0;
 
     let resp = if let Some(existing) = initial_response {
         existing
@@ -1627,13 +1796,19 @@ async fn run_single_stream(
 
     let mut stream = resp.bytes_stream();
     let mut written = 0u64;
+    let stage_threshold = if cache_enabled {
+        WORKER_STAGE_BYTES
+    } else {
+        WRITE_BUFFER_BYTES
+    };
     let buf_cap = probe
         .total_size
-        .map(|s| (s.min(WRITE_BUFFER_BYTES as u64) as usize).max(64 * 1024))
-        .unwrap_or(WRITE_BUFFER_BYTES);
+        .map(|s| (s.min(stage_threshold as u64) as usize).max(64 * 1024))
+        .unwrap_or(stage_threshold);
     let mut write_buf = Vec::with_capacity(buf_cap);
     let mut spare_buf: Option<Vec<u8>> = None;
     let mut pending_flush: Option<tokio::task::JoinHandle<Result<Vec<u8>>>> = None;
+    let mut bg_flush: Option<tokio::task::JoinHandle<Result<()>>> = None;
     let mut buf_start = 0u64;
 
     let start_instant = Instant::now();
@@ -1642,7 +1817,7 @@ async fn run_single_stream(
     let mut short_samples: VecDeque<(Instant, u64)> = VecDeque::with_capacity(32);
     short_samples.push_back((start_instant, 0));
     let mut history_ring: VecDeque<u64> = VecDeque::with_capacity(120);
-    let disk_counter = writer.disk_written_counter();
+    let disk_counter = write_cache.disk_written_counter();
     let mut last_disk_bytes = disk_counter.load(Ordering::Relaxed);
     let mut telemetry = crate::types::SmartTelemetry::new();
 
@@ -1683,22 +1858,58 @@ async fn run_single_stream(
             offset += step;
             written += step as u64;
 
-            if write_buf.len() >= WRITE_BUFFER_BYTES {
-                if let Some(prev) = pending_flush.take() {
-                    let recycled = prev.await.context("Disk write task panicked")??;
-                    spare_buf = Some(recycled);
+            if write_buf.len() >= stage_threshold {
+                if cache_enabled {
+                    let outcome = write_cache.stage_write(buf_start, &write_buf);
+                    write_buf.clear();
+                    match outcome {
+                        StageOutcome::Buffered {
+                            need_hard_flush: true,
+                            ..
+                        } => {
+                            if let Some(bg) = bg_flush.take() {
+                                bg.await.context("Disk write task panicked")??;
+                            }
+                            let c = Arc::clone(&write_cache);
+                            tokio::task::spawn_blocking(move || c.flush_hard())
+                                .await
+                                .context("Disk write task panicked")??;
+                        }
+                        StageOutcome::Buffered {
+                            need_soft_flush: true,
+                            ..
+                        } => {
+                            let bg_done = bg_flush.as_ref().map_or(true, |h| h.is_finished());
+                            if bg_done {
+                                if let Some(prev_bg) = bg_flush.take() {
+                                    prev_bg.await.context("Disk write task panicked")??;
+                                }
+                                let c = Arc::clone(&write_cache);
+                                bg_flush = Some(tokio::task::spawn_blocking(move || {
+                                    c.flush_soft()?;
+                                    Ok(())
+                                }));
+                            }
+                        }
+                        StageOutcome::Buffered { .. } | StageOutcome::Direct => {}
+                    }
+                } else {
+                    if let Some(prev) = pending_flush.take() {
+                        let recycled = prev.await.context("Disk write task panicked")??;
+                        spare_buf = Some(recycled);
+                    }
+                    let next_buf = spare_buf
+                        .take()
+                        .unwrap_or_else(|| Vec::with_capacity(buf_cap));
+                    let mut data = std::mem::replace(&mut write_buf, next_buf);
+                    let c = Arc::clone(&write_cache);
+                    let pos = buf_start;
+                    pending_flush = Some(tokio::task::spawn_blocking(move || {
+                        c.write_direct(pos, &data)?;
+                        data.clear();
+                        Ok(data)
+                    }));
                 }
-                let next_buf = spare_buf
-                    .take()
-                    .unwrap_or_else(|| Vec::with_capacity(buf_cap));
-                let mut data = std::mem::replace(&mut write_buf, next_buf);
-                let w = writer.clone();
-                let pos = buf_start;
-                pending_flush = Some(tokio::task::spawn_blocking(move || {
-                    w.write_all_at(pos, &data)?;
-                    data.clear();
-                    Ok(data)
-                }));
                 buf_start = written;
             }
         }
@@ -1761,37 +1972,54 @@ async fn run_single_stream(
     if let Some(prev) = pending_flush.take() {
         let _ = prev.await.context("Disk write task panicked")??;
     }
-    if !write_buf.is_empty() {
-        let w = writer.clone();
-        tokio::task::spawn_blocking(move || w.write_all_at(buf_start, &write_buf)).await??;
+    if let Some(bg) = bg_flush.take() {
+        bg.await.context("Disk write task panicked")??;
     }
 
-    match control.current_signal() {
-        ControlSignal::Pause => {
-            // Non-resumable stream cannot safely resume mid-file, mark Paused cleanly
-            let mut snap = snapshot.write();
-            snap.status = DownloadStatus::Paused;
-            snap.instant_speed_bps = 0;
-            snap.active_connections = 0;
-            bail!("__PAUSED__");
+    if control.current_signal() == ControlSignal::Cancel {
+        let p = write_cache.part_path().to_path_buf();
+        drop(write_cache);
+        let _ = std::fs::remove_file(p);
+        let mut snap = snapshot.write();
+        snap.status = DownloadStatus::Cancelled;
+        snap.instant_speed_bps = 0;
+        snap.active_connections = 0;
+        bail!("__CANCELLED__");
+    }
+
+    if !write_buf.is_empty() {
+        if cache_enabled {
+            write_cache.stage_write(buf_start, &write_buf);
+            write_buf.clear();
+        } else {
+            let c = Arc::clone(&write_cache);
+            tokio::task::spawn_blocking(move || c.write_direct(buf_start, &write_buf)).await??;
         }
-        ControlSignal::Cancel => {
-            let p = writer.part_path().to_path_buf();
-            drop(writer);
-            let _ = std::fs::remove_file(p);
-            let mut snap = snapshot.write();
-            snap.status = DownloadStatus::Cancelled;
-            snap.instant_speed_bps = 0;
-            snap.active_connections = 0;
-            bail!("__CANCELLED__");
-        }
-        ControlSignal::Run => {}
+    }
+    if cache_enabled {
+        let c = Arc::clone(&write_cache);
+        tokio::task::spawn_blocking(move || c.flush_all())
+            .await
+            .context("Disk write task panicked")??;
+    }
+
+    if control.current_signal() == ControlSignal::Pause {
+        // Non-resumable stream cannot safely resume mid-file, mark Paused cleanly
+        let mut snap = snapshot.write();
+        snap.status = DownloadStatus::Paused;
+        snap.instant_speed_bps = 0;
+        snap.disk_io_bps = 0;
+        snap.active_connections = 0;
+        bail!("__PAUSED__");
     }
 
     if probe.total_size.is_none() {
-        writer.set_len(written)?;
+        write_cache.set_len(written)?;
     }
 
+    let writer = Arc::try_unwrap(write_cache)
+        .map_err(|_| anyhow!("Write cache references still alive at finalize"))?
+        .into_writer();
     let overwrite = get_http_config().overwrite_existing;
     let final_path =
         tokio::task::spawn_blocking(move || writer.finalize_with_overwrite(overwrite)).await??;

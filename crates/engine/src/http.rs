@@ -26,6 +26,7 @@ pub struct HttpClientConfig {
     pub enable_dual_stack: bool,
     pub max_retries_per_worker: u32,
     pub overwrite_existing: bool,
+    pub http_write_cache_mb: u32,
 }
 
 impl Default for HttpClientConfig {
@@ -37,6 +38,7 @@ impl Default for HttpClientConfig {
             enable_dual_stack: true,
             max_retries_per_worker: 5,
             overwrite_existing: false,
+            http_write_cache_mb: crate::storage::DEFAULT_HTTP_WRITE_CACHE_MB,
         }
     }
 }
@@ -55,6 +57,7 @@ impl From<&EngineSettings> for HttpClientConfig {
             enable_dual_stack: s.enable_dual_stack,
             max_retries_per_worker: s.max_retries_per_worker.clamp(1, 20),
             overwrite_existing: s.overwrite_existing,
+            http_write_cache_mb: s.http_write_cache_mb.min(crate::storage::MAX_HTTP_WRITE_CACHE_MB),
         }
     }
 }
