@@ -154,6 +154,7 @@ pub struct SettingsWindow {
     concurrent_input: Entity<InputState>,
     conns_input: Entity<InputState>,
     global_limit_input: Entity<InputState>,
+    http_write_cache_input: Entity<InputState>,
     retries_input: Entity<InputState>,
     proxy_input: Entity<InputState>,
     timeout_input: Entity<InputState>,
@@ -222,6 +223,11 @@ impl SettingsWindow {
                         .map(|b| (b / 1024).to_string())
                         .unwrap_or_else(|| "0".to_string()),
                 )
+        });
+        let http_write_cache_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("0 = Off")
+                .default_value(s.http_write_cache_mb.to_string())
         });
         let retries_input =
             cx.new(|cx| InputState::new(window, cx).default_value(s.max_retries_per_worker.to_string()));
@@ -334,6 +340,7 @@ impl SettingsWindow {
             concurrent_input,
             conns_input,
             global_limit_input,
+            http_write_cache_input,
             retries_input,
             proxy_input,
             timeout_input,
@@ -438,6 +445,9 @@ impl SettingsWindow {
                 cx,
             )
         });
+        self.http_write_cache_input.update(cx, |st, cx| {
+            st.set_value(s.http_write_cache_mb.to_string(), window, cx)
+        });
         self.retries_input.update(cx, |st, cx| {
             st.set_value(s.max_retries_per_worker.to_string(), window, cx)
         });
@@ -524,6 +534,14 @@ impl SettingsWindow {
         } else {
             Some(global_kbps * 1024)
         };
+        let http_write_cache_mb = self
+            .http_write_cache_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(64)
+            .min(2048);
         let max_retries_per_worker = self
             .retries_input
             .read(cx)
@@ -635,6 +653,7 @@ impl SettingsWindow {
             user_agent_mode: self.ua_mode,
             connect_timeout_secs,
             max_retries_per_worker,
+            http_write_cache_mb,
             overwrite_existing: self.overwrite,
             auto_verify_checksum: self.auto_verify,
             auto_check_updates: self.auto_check_updates,
@@ -1030,6 +1049,13 @@ impl SettingsWindow {
                     .trim()
                     .parse::<u64>()
                     .unwrap_or(u64::MAX);
+                let http_cache_cur = self
+                    .http_write_cache_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(u32::MAX);
 
                 let conc_presets: Vec<_> = [1usize, 2, 3, 5, 8]
                     .into_iter()
@@ -1089,6 +1115,31 @@ impl SettingsWindow {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.global_limit_input
                                 .update(cx, |st, cx| st.set_value(kbps.to_string(), window, cx));
+                            cx.notify();
+                        }))
+                })
+                .collect();
+
+                let http_cache_presets: Vec<_> = [
+                    (0u32, "Off"),
+                    (32, "32 MB"),
+                    (64, "64 MB"),
+                    (128, "128 MB"),
+                    (256, "256 MB"),
+                ]
+                .into_iter()
+                .map(|(mb, lbl)| {
+                    Button::new(SharedString::from(format!("http-cache-{mb}")))
+                        .xsmall()
+                        .with_variant(if http_cache_cur == mb {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .label(lbl)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.http_write_cache_input
+                                .update(cx, |st, cx| st.set_value(mb.to_string(), window, cx));
                             cx.notify();
                         }))
                 })
@@ -1160,6 +1211,41 @@ impl SettingsWindow {
                                             .children(cap_presets)
                                             .child(div().flex_1().child(Input::new(&self.global_limit_input).xsmall()))
                                             .child(div().text_xs().text_color(muted).child("KB/s")),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).bg(border_col))
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("Disk Write Cache"),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .children(http_cache_presets)
+                                            .child(
+                                                div()
+                                                    .w(px(68.0))
+                                                    .child(Input::new(&self.http_write_cache_input).xsmall()),
+                                            )
+                                            .child(div().text_xs().text_color(muted).child("MB")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("Buffers HTTP chunks in RAM and flushes sequentially to reduce HDD freezes and drive wear."),
                                     ),
                             ),
                     )

@@ -1,11 +1,12 @@
 use crate::ranges::RangeSet;
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tracing::warn;
 
 #[cfg(windows)]
@@ -15,6 +16,59 @@ use std::os::windows::io::AsRawHandle;
 
 #[cfg(not(windows))]
 use std::os::unix::fs::FileExt;
+
+pub const DEFAULT_HTTP_WRITE_CACHE_MB: u32 = 64;
+pub const MAX_HTTP_WRITE_CACHE_MB: u32 = 2048;
+const HTTP_WRITE_CACHE_MAX_EXTENT_BYTES: usize = 8 * 1024 * 1024;
+const HTTP_WRITE_CACHE_SMALL_EXTENT_BYTES: usize = 1024 * 1024;
+const HTTP_WRITE_CACHE_RECENT_WINDOW_SEQS: u64 = 32;
+
+pub fn http_write_cache_bytes_from_mb(mb: u32) -> usize {
+    let clamped = mb.min(MAX_HTTP_WRITE_CACHE_MB) as usize;
+    clamped.saturating_mul(1024 * 1024)
+}
+
+/// Temporarily drops the current worker thread to Windows background I/O priority
+/// (`THREAD_MODE_BACKGROUND_BEGIN`) while flushing download buffers so interactive
+/// desktop apps, Explorer, and the OS pagefile always preempt download writes on an HDD.
+#[cfg(windows)]
+pub(crate) struct BackgroundIoGuard {
+    active: bool,
+}
+
+#[cfg(windows)]
+impl BackgroundIoGuard {
+    pub(crate) fn enter() -> Self {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        };
+        let active =
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) }.is_ok();
+        Self { active }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BackgroundIoGuard {
+    fn drop(&mut self) {
+        if self.active {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+            };
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) struct BackgroundIoGuard;
+
+#[cfg(not(windows))]
+impl BackgroundIoGuard {
+    pub(crate) fn enter() -> Self {
+        Self
+    }
+}
 
 pub fn part_path_for(save_dir: &Path, filename: &str) -> PathBuf {
     save_dir.join(format!("{filename}.dart.part"))
@@ -366,6 +420,472 @@ impl PositionalWriter {
     }
 }
 
+struct HttpDirtyExtent {
+    data: Vec<u8>,
+    last_seq: u64,
+}
+
+#[derive(Default)]
+struct HttpCacheState {
+    dirty: BTreeMap<u64, HttpDirtyExtent>,
+    dirty_bytes: usize,
+    flushing_bytes: usize,
+    flushed_total_bytes: u64,
+    seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageOutcome {
+    /// Cache budget is 0 — caller should write directly via `write_direct`.
+    Direct,
+    /// Chunk was coalesced into RAM.
+    Buffered {
+        need_soft_flush: bool,
+        need_hard_flush: bool,
+    },
+}
+
+/// Bounded, write-only RAM write-coalescing cache for HTTP downloads.
+///
+/// Replaces concurrent per-worker random-offset `seek_write` calls with large coalesced
+/// extents (up to 8 MiB) flushed on a single serialized thread in ascending file-offset
+/// elevator order at Windows background I/O priority.
+///
+/// Lock ordering invariant (deadlock-free):
+/// - `flush_lock` is ALWAYS acquired before `state` whenever both are needed.
+/// - `state` is NEVER held across `writer.write_all_at` disk I/O.
+pub struct HttpWriteCache {
+    writer: PositionalWriter,
+    budget_bytes: usize,
+    max_extent_bytes: usize,
+    flush_lock: Mutex<()>,
+    state: Mutex<HttpCacheState>,
+    bg_flush_running: AtomicBool,
+}
+
+impl HttpWriteCache {
+    pub fn new(writer: PositionalWriter, budget_bytes: usize) -> Self {
+        Self::with_max_extent(writer, budget_bytes, HTTP_WRITE_CACHE_MAX_EXTENT_BYTES)
+    }
+
+    pub fn with_max_extent(
+        writer: PositionalWriter,
+        budget_bytes: usize,
+        max_extent_bytes: usize,
+    ) -> Self {
+        Self {
+            writer,
+            budget_bytes,
+            max_extent_bytes: max_extent_bytes.max(1),
+            flush_lock: Mutex::new(()),
+            state: Mutex::new(HttpCacheState::default()),
+            bg_flush_running: AtomicBool::new(false),
+        }
+    }
+
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    pub fn part_path(&self) -> &Path {
+        self.writer.part_path()
+    }
+
+    pub fn meta_path(&self) -> &Path {
+        self.writer.meta_path()
+    }
+
+    pub fn disk_written_counter(&self) -> Arc<AtomicU64> {
+        self.writer.disk_written_counter()
+    }
+
+    pub fn set_len(&self, len: u64) -> Result<()> {
+        self.writer.set_len(len)
+    }
+
+    pub fn into_writer(self) -> PositionalWriter {
+        self.writer
+    }
+
+    /// Total bytes ingested through this cache (`dirty + flushing + flushed`).
+    /// Invariant across flushes so live download progress/speed never spikes or dips.
+    pub fn total_ingested_bytes(&self) -> u64 {
+        let st = self.state.lock();
+        st.flushed_total_bytes
+            .saturating_add(st.dirty_bytes as u64)
+            .saturating_add(st.flushing_bytes as u64)
+    }
+
+    pub fn dirty_bytes(&self) -> usize {
+        self.state.lock().dirty_bytes
+    }
+
+    pub fn try_claim_bg_flush(&self) -> bool {
+        self.bg_flush_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn release_bg_flush(&self) {
+        self.bg_flush_running.store(false, Ordering::Release);
+    }
+
+    /// Stages a chunk into RAM without doing disk I/O.
+    pub fn stage_write(&self, offset: u64, data: &[u8]) -> StageOutcome {
+        if data.is_empty() {
+            return StageOutcome::Buffered {
+                need_soft_flush: false,
+                need_hard_flush: false,
+            };
+        }
+        if self.budget_bytes == 0 {
+            return StageOutcome::Direct;
+        }
+
+        let (dirty_now, total_buffered) = {
+            let mut st = self.state.lock();
+            st.seq = st.seq.wrapping_add(1);
+            let seq = st.seq;
+            let max_ext = self.max_extent_bytes;
+            let HttpCacheState {
+                dirty, dirty_bytes, ..
+            } = &mut *st;
+            insert_http_write(dirty, dirty_bytes, offset, data, seq, max_ext);
+            (st.dirty_bytes, st.dirty_bytes.saturating_add(st.flushing_bytes))
+        };
+
+        let hard_limit = self.budget_bytes;
+        let soft_limit = (hard_limit / 4).saturating_mul(3);
+        StageOutcome::Buffered {
+            need_soft_flush: soft_limit > 0 && dirty_now >= soft_limit,
+            need_hard_flush: total_buffered >= hard_limit,
+        }
+    }
+
+    /// Direct serialized pass-through write used when `budget_bytes == 0`.
+    pub fn write_direct(&self, offset: u64, data: &[u8]) -> Result<Vec<(u64, u64)>> {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _flush_guard = self.flush_lock.lock();
+        let _io_guard = BackgroundIoGuard::enter();
+        self.writer.write_all_at(offset, data)?;
+        let len = data.len() as u64;
+        {
+            let mut st = self.state.lock();
+            st.flushed_total_bytes = st.flushed_total_bytes.saturating_add(len);
+        }
+        Ok(vec![(offset, offset.saturating_add(len))])
+    }
+
+    /// Non-blocking soft watermark flush (75% -> 50%) in ascending offset elevator order.
+    pub fn flush_soft(&self) -> Result<Vec<(u64, u64)>> {
+        if self.budget_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        self.flush_to_watermark(self.budget_bytes / 2, false)
+    }
+
+    /// Blocking hard watermark flush (100% -> 50%) providing backpressure when disk lags network.
+    pub fn flush_hard(&self) -> Result<Vec<(u64, u64)>> {
+        if self.budget_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        self.flush_to_watermark(self.budget_bytes / 2, true)
+    }
+
+    /// Flushes all remaining dirty extents in ascending offset order (used on pause/completion).
+    pub fn flush_all(&self) -> Result<Vec<(u64, u64)>> {
+        if self.budget_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let _flush_guard = self.flush_lock.lock();
+        let batch = {
+            let mut st = self.state.lock();
+            if st.dirty.is_empty() {
+                return Ok(Vec::new());
+            }
+            let drained = std::mem::take(&mut st.dirty);
+            let mut out = Vec::with_capacity(drained.len());
+            for (off, ext) in drained {
+                let len = ext.data.len();
+                st.dirty_bytes = st.dirty_bytes.saturating_sub(len);
+                st.flushing_bytes = st.flushing_bytes.saturating_add(len);
+                out.push((off, ext.data));
+            }
+            out
+        };
+        self.write_flushing_batch(batch)
+    }
+
+    fn flush_to_watermark(
+        &self,
+        target_dirty_bytes: usize,
+        blocking: bool,
+    ) -> Result<Vec<(u64, u64)>> {
+        let _flush_guard = if blocking {
+            self.flush_lock.lock()
+        } else {
+            match self.flush_lock.try_lock() {
+                Some(g) => g,
+                None => return Ok(Vec::new()),
+            }
+        };
+
+        let trigger_threshold = if blocking {
+            self.budget_bytes
+        } else {
+            (self.budget_bytes / 4).saturating_mul(3)
+        };
+
+        let batch = {
+            let mut st = self.state.lock();
+            let check_bytes = if blocking {
+                st.dirty_bytes.saturating_add(st.flushing_bytes)
+            } else {
+                st.dirty_bytes
+            };
+            if check_bytes < trigger_threshold || st.dirty_bytes <= target_dirty_bytes {
+                return Ok(Vec::new());
+            }
+            let bytes_to_flush = st.dirty_bytes.saturating_sub(target_dirty_bytes);
+            let current_seq = st.seq;
+
+            // Prioritize extents that are large enough for sequential sweeps or older than
+            // actively filling chunks, then sort the chosen batch in ascending offset order.
+            let mut candidates: Vec<(bool, u64, u64, usize)> = Vec::with_capacity(st.dirty.len());
+            for (&off, ext) in &st.dirty {
+                let is_small_and_recent = ext.data.len() < HTTP_WRITE_CACHE_SMALL_EXTENT_BYTES
+                    && current_seq.saturating_sub(ext.last_seq)
+                        < HTTP_WRITE_CACHE_RECENT_WINDOW_SEQS;
+                candidates.push((is_small_and_recent, ext.last_seq, off, ext.data.len()));
+            }
+            candidates.sort_unstable_by_key(|&(small_recent, last_seq, off, _)| {
+                (small_recent, last_seq, off)
+            });
+
+            let mut chosen_offsets: Vec<u64> = Vec::new();
+            let mut picked_bytes = 0usize;
+            for (_, _, off, len) in candidates {
+                chosen_offsets.push(off);
+                picked_bytes = picked_bytes.saturating_add(len);
+                if picked_bytes >= bytes_to_flush {
+                    break;
+                }
+            }
+            // Elevator sort: ascending file offset for sequential HDD sweeps
+            chosen_offsets.sort_unstable();
+
+            let mut out: Vec<(u64, Vec<u8>)> = Vec::with_capacity(chosen_offsets.len());
+            for off in chosen_offsets {
+                if let Some(ext) = st.dirty.remove(&off) {
+                    let len = ext.data.len();
+                    st.dirty_bytes = st.dirty_bytes.saturating_sub(len);
+                    st.flushing_bytes = st.flushing_bytes.saturating_add(len);
+                    out.push((off, ext.data));
+                }
+            }
+            out
+        };
+
+        self.write_flushing_batch(batch)
+    }
+
+    fn write_flushing_batch(&self, batch: Vec<(u64, Vec<u8>)>) -> Result<Vec<(u64, u64)>> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch_total_bytes: usize = batch.iter().map(|(_, d)| d.len()).sum();
+        let mut written_ranges = Vec::with_capacity(batch.len());
+        let mut written_total_bytes = 0u64;
+        let mut first_err: Option<anyhow::Error> = None;
+
+        {
+            let _io_guard = BackgroundIoGuard::enter();
+            for (off, data) in batch {
+                if let Err(err) = self.writer.write_all_at(off, &data) {
+                    first_err = Some(err);
+                    break;
+                }
+                let len = data.len() as u64;
+                written_total_bytes = written_total_bytes.saturating_add(len);
+                written_ranges.push((off, off.saturating_add(len)));
+            }
+        }
+
+        {
+            let mut st = self.state.lock();
+            st.flushing_bytes = st.flushing_bytes.saturating_sub(batch_total_bytes);
+            st.flushed_total_bytes = st.flushed_total_bytes.saturating_add(written_total_bytes);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(written_ranges)
+    }
+}
+
+fn insert_http_write(
+    dirty: &mut BTreeMap<u64, HttpDirtyExtent>,
+    dirty_bytes: &mut usize,
+    mut offset: u64,
+    mut data: &[u8],
+    seq: u64,
+    max_extent_bytes: usize,
+) {
+    while !data.is_empty() {
+        let take = data.len().min(max_extent_bytes);
+        insert_http_write_bounded(
+            dirty,
+            dirty_bytes,
+            offset,
+            &data[..take],
+            seq,
+            max_extent_bytes,
+        );
+        offset = offset.saturating_add(take as u64);
+        data = &data[take..];
+    }
+}
+
+fn insert_http_write_bounded(
+    dirty: &mut BTreeMap<u64, HttpDirtyExtent>,
+    dirty_bytes: &mut usize,
+    offset: u64,
+    slice: &[u8],
+    seq: u64,
+    max_extent_bytes: usize,
+) {
+    let end = offset.saturating_add(slice.len() as u64);
+
+    // Fast path: check immediate predecessor (`prev_start <= offset`)
+    if let Some((&prev_start, prev_ext)) = dirty.range(..=offset).next_back() {
+        let prev_end = prev_start.saturating_add(prev_ext.data.len() as u64);
+        if prev_end == offset && prev_ext.data.len().saturating_add(slice.len()) <= max_extent_bytes {
+            // Check whether any existing extent overlaps `[offset, end)` before fast-appending
+            let has_right_overlap = dirty
+                .range(offset..end)
+                .next()
+                .is_some();
+            if !has_right_overlap {
+                let prev = dirty.get_mut(&prev_start).unwrap();
+                prev.data.extend_from_slice(slice);
+                prev.last_seq = seq;
+                *dirty_bytes = dirty_bytes.saturating_add(slice.len());
+                // Also coalesce with immediate right neighbor if contiguous and within cap
+                try_merge_right(dirty, prev_start, seq, max_extent_bytes);
+                return;
+            }
+        }
+    }
+
+    // General path: handle any left/right overlap cleanly so extents never overlap.
+    // 1. Check predecessor starting strictly before `offset` that overlaps `offset`.
+    if let Some((&prev_start, prev_ext)) = dirty.range(..offset).next_back() {
+        let prev_end = prev_start.saturating_add(prev_ext.data.len() as u64);
+        if prev_end > offset {
+            if prev_end >= end {
+                // Incoming write is completely contained inside `prev_ext`: overwrite in place.
+                let rel_start = (offset - prev_start) as usize;
+                let prev = dirty.get_mut(&prev_start).unwrap();
+                prev.data[rel_start..rel_start + slice.len()].copy_from_slice(slice);
+                prev.last_seq = seq;
+                return;
+            }
+            // Partial overlap on the left: truncate `prev_ext` at `offset`.
+            let keep_len = (offset - prev_start) as usize;
+            let prev = dirty.get_mut(&prev_start).unwrap();
+            let removed = prev.data.len() - keep_len;
+            prev.data.truncate(keep_len);
+            *dirty_bytes = dirty_bytes.saturating_sub(removed);
+        }
+    }
+
+    // 2. Remove or trim any extents starting in `[offset, end)`.
+    let overlapping_keys: Vec<u64> = dirty.range(offset..end).map(|(&k, _)| k).collect();
+    for key in overlapping_keys {
+        if let Some(ext) = dirty.remove(&key) {
+            let ext_len = ext.data.len();
+            let ext_end = key.saturating_add(ext_len as u64);
+            *dirty_bytes = dirty_bytes.saturating_sub(ext_len);
+            if ext_end > end {
+                let trim = (end - key) as usize;
+                let tail = ext.data[trim..].to_vec();
+                let tail_len = tail.len();
+                dirty.insert(
+                    end,
+                    HttpDirtyExtent {
+                        data: tail,
+                        last_seq: ext.last_seq,
+                    },
+                );
+                *dirty_bytes = dirty_bytes.saturating_add(tail_len);
+            }
+        }
+    }
+
+    // 3. Insert the new extent (attempting left append if predecessor now touches `offset`).
+    let inserted_key = if let Some((&prev_start, prev_ext)) = dirty.range(..offset).next_back() {
+        let prev_end = prev_start.saturating_add(prev_ext.data.len() as u64);
+        if prev_end == offset && prev_ext.data.len().saturating_add(slice.len()) <= max_extent_bytes
+        {
+            let prev = dirty.get_mut(&prev_start).unwrap();
+            prev.data.extend_from_slice(slice);
+            prev.last_seq = seq;
+            *dirty_bytes = dirty_bytes.saturating_add(slice.len());
+            prev_start
+        } else {
+            dirty.insert(
+                offset,
+                HttpDirtyExtent {
+                    data: slice.to_vec(),
+                    last_seq: seq,
+                },
+            );
+            *dirty_bytes = dirty_bytes.saturating_add(slice.len());
+            offset
+        }
+    } else {
+        dirty.insert(
+            offset,
+            HttpDirtyExtent {
+                data: slice.to_vec(),
+                last_seq: seq,
+            },
+        );
+        *dirty_bytes = dirty_bytes.saturating_add(slice.len());
+        offset
+    };
+
+    try_merge_right(dirty, inserted_key, seq, max_extent_bytes);
+}
+
+fn try_merge_right(
+    dirty: &mut BTreeMap<u64, HttpDirtyExtent>,
+    key: u64,
+    seq: u64,
+    max_extent_bytes: usize,
+) {
+    let Some((cur_end, cur_len)) = dirty
+        .get(&key)
+        .map(|e| (key.saturating_add(e.data.len() as u64), e.data.len()))
+    else {
+        return;
+    };
+    let can_merge = dirty
+        .get(&cur_end)
+        .is_some_and(|next| cur_len.saturating_add(next.data.len()) <= max_extent_bytes);
+    if can_merge {
+        if let Some(next) = dirty.remove(&cur_end) {
+            if let Some(cur) = dirty.get_mut(&key) {
+                cur.data.extend_from_slice(&next.data);
+                cur.last_seq = cur.last_seq.max(seq).max(next.last_seq);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +903,122 @@ mod tests {
         assert_eq!(std::fs::read(&final_path).unwrap(), b"HELLO___WORLD123");
         assert!(!part_path_for(dir.path(), "test.bin").exists());
         assert!(!meta_path_for(dir.path(), "test.bin").exists());
+    }
+
+    #[test]
+    fn http_write_cache_coalesces_contiguous_and_out_of_order_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = PositionalWriter::open_or_create(dir.path(), "coal.bin", Some(32), false).unwrap();
+        let cache = HttpWriteCache::with_max_extent(writer, 1024, 64);
+
+        // Out-of-order writes that bridge into one contiguous extent
+        assert_eq!(
+            cache.stage_write(16, b"01234567"),
+            StageOutcome::Buffered {
+                need_soft_flush: false,
+                need_hard_flush: false,
+            }
+        );
+        cache.stage_write(0, b"ABCDEFGH");
+        cache.stage_write(8, b"IJKLMNOP");
+        cache.stage_write(24, b"89abcdef");
+
+        assert_eq!(cache.dirty_bytes(), 32);
+        assert_eq!(cache.total_ingested_bytes(), 32);
+        assert_eq!(cache.state.lock().dirty.len(), 1);
+
+        let ranges = cache.flush_all().unwrap();
+        assert_eq!(ranges, vec![(0, 32)]);
+        assert_eq!(cache.dirty_bytes(), 0);
+        assert_eq!(cache.total_ingested_bytes(), 32);
+
+        let final_path = cache.into_writer().finalize().unwrap();
+        assert_eq!(
+            std::fs::read(&final_path).unwrap(),
+            b"ABCDEFGHIJKLMNOP0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn http_write_cache_handles_overlapping_retries_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = PositionalWriter::open_or_create(dir.path(), "overlap.bin", Some(16), false).unwrap();
+        let cache = HttpWriteCache::with_max_extent(writer, 1024, 64);
+
+        cache.stage_write(0, b"aaaaBBBBccccDDDD");
+        // Overwrite middle in place
+        cache.stage_write(4, b"1111");
+        // Partial left + right overlap
+        cache.stage_write(6, b"222233");
+        assert_eq!(cache.dirty_bytes(), 16);
+
+        let ranges = cache.flush_all().unwrap();
+        assert_eq!(ranges, vec![(0, 16)]);
+        let final_path = cache.into_writer().finalize().unwrap();
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"aaaa11222233DDDD");
+    }
+
+    #[test]
+    fn http_write_cache_evicts_sorted_under_budget_and_preserves_ingested_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let total = 16 * 1024u64;
+        let writer =
+            PositionalWriter::open_or_create(dir.path(), "budget.bin", Some(total), false).unwrap();
+        // Budget = 8 KiB, max extent = 2 KiB
+        let cache = HttpWriteCache::with_max_extent(writer, 8 * 1024, 2 * 1024);
+
+        // Write 8 scattered 2 KiB chunks in reverse order
+        for idx in (0..8u64).rev() {
+            let off = idx * 2048;
+            let payload = vec![(idx as u8) + 1; 2048];
+            let outcome = cache.stage_write(off, &payload);
+            if matches!(
+                outcome,
+                StageOutcome::Buffered {
+                    need_hard_flush: true,
+                    ..
+                }
+            ) {
+                let flushed = cache.flush_hard().unwrap();
+                // Verify flushed offsets are in ascending elevator order
+                for pair in flushed.windows(2) {
+                    assert!(
+                        pair[0].0 < pair[1].0,
+                        "Expected ascending offset order, got {:?}",
+                        flushed
+                    );
+                }
+            }
+        }
+
+        assert_eq!(cache.total_ingested_bytes(), total);
+        let rest = cache.flush_all().unwrap();
+        for pair in rest.windows(2) {
+            assert!(pair[0].0 < pair[1].0);
+        }
+        assert_eq!(cache.dirty_bytes(), 0);
+        assert_eq!(cache.total_ingested_bytes(), total);
+
+        let final_path = cache.into_writer().finalize().unwrap();
+        let bytes = std::fs::read(&final_path).unwrap();
+        assert_eq!(bytes.len(), total as usize);
+        for idx in 0..8usize {
+            assert!(bytes[idx * 2048..(idx + 1) * 2048].iter().all(|&b| b == (idx as u8) + 1));
+        }
+    }
+
+    #[test]
+    fn http_write_cache_zero_budget_uses_direct_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = PositionalWriter::open_or_create(dir.path(), "direct.bin", Some(8), false).unwrap();
+        let cache = HttpWriteCache::new(writer, 0);
+
+        assert_eq!(cache.stage_write(0, b"12345678"), StageOutcome::Direct);
+        let ranges = cache.write_direct(0, b"12345678").unwrap();
+        assert_eq!(ranges, vec![(0, 8)]);
+        assert_eq!(cache.total_ingested_bytes(), 8);
+
+        let final_path = cache.into_writer().finalize().unwrap();
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"12345678");
     }
 }
